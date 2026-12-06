@@ -78,6 +78,12 @@ Use the installed `llama-server-mc` launcher through **External…** or the bund
 - **Audio:** In Audio Studio, choose a Whisper model and select your NVIDIA GPU before transcribing. For dictation with Whisper, select the CUDA device in the Whisper settings. ToshLLM uses the included Whisper executables.
 - **Metal:** Choose a compatible AMD device in the relevant GPU picker to run that workload with Metal.
 
+### Image generation on CUDA
+
+In this run, the bundled stable-diffusion.cpp engine (`sd-cli`) used an NVIDIA GeForce RTX 3090 to generate a 1,024 × 1,024 image with Z-Image Turbo in 16 seconds at eight steps.
+
+![ToshLLM MC Image Studio showing a generated arctic fox, the GeForce RTX GPU selection, and the 16-second generation time](Assets/toshllm-mc-sd-cuda.png)
+
 ## Credits and license
 
 ToshLLM MC is based on [ToshLLM by Engelbert Delgado and contributors](https://github.com/engeldlgado/toshllm). CUDA support uses the [intel-mac-cuda project](https://github.com/buyddy/intel-mac-cuda). See the repository’s [license](LICENSE).
