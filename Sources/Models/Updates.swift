@@ -31,6 +31,9 @@ final class UpdateChecker: ObservableObject {
     private var checksumsURL: URL?
     private var periodicTask: Task<Void, Never>?
 
+    nonisolated static let appUpdatesEnabled =
+        AppInfo.updatesEnabled && Bundle.main.object(forInfoDictionaryKey: "TOSHDisableAppUpdates") as? Bool != true
+
     static let releasesAPI = "https://api.github.com/repos/engeldlgado/toshllm/releases/latest"
 
     /// Re-checks every hour while the app stays open, for people who never
@@ -82,7 +85,7 @@ final class UpdateChecker: ObservableObject {
     /// Downloads the release DMG to ~/Downloads, verifies it against the
     /// published checksums, installs the app into place and relaunches it.
     func downloadAndInstall() async {
-        guard !installing else { return }
+        guard Self.appUpdatesEnabled, !installing else { return }
         // The DMG asset may not have been uploaded yet when the release was
         // first detected (CI uploads it after creating the release); refresh
         // before giving up and sending the user to the website.

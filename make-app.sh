@@ -46,22 +46,41 @@ fi
 # Another product can be packaged from this tree without editing it: these set its name, bundle id,
 # data folder, version, icon, updater and defaults (TOSH_APP_DEFAULTS), and a plain build keeps ToshLLM's.
 APP_NAME="${TOSH_APP_NAME:-ToshLLM}"
+APP_BUNDLE_NAME="${TOSH_APP_BUNDLE_NAME:-$APP_NAME}"
 BUNDLE_ID="${TOSH_BUNDLE_ID:-dev.engel.toshllm}"
 PRODUCT_VERSION="${TOSH_PRODUCT_VERSION:-$VERSION}"
 APP_ICON="${TOSH_APP_ICON:-AppIcon.icon}"
 
-APP="dist/$APP_NAME.app"
+APP="dist/$APP_BUNDLE_NAME.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 cp "$SWIFT_BIN" "$APP/Contents/MacOS/ToshLLM"
 [ -f AppIcon.icns ] && cp AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 
-# llama.cpp binaries (static build = portable): vendor/ first (reproducible,
-# produced by scripts/build-engines.sh), then the local development checkout.
+# llama.cpp binaries: opt-in MC dynamic release engine, or static build (vendor/ first,
+# produced by scripts/build-engines.sh, then local development checkout).
 LLAMA_STATIC="vendor/llama.cpp/build-static/bin"
 [ -x "$LLAMA_STATIC/llama-server" ] || LLAMA_STATIC="$HOME/dev/repositorios/llama.cpp/build-static/bin"
-if [ -x "$LLAMA_STATIC/llama-server" ]; then
+if [ -n "${TOSH_LLAMA_MC_DIR:-}" ]; then
+    if [ ! -x "$TOSH_LLAMA_MC_DIR/llama-server" ]; then
+        echo "ERROR: TOSH_LLAMA_MC_DIR ($TOSH_LLAMA_MC_DIR) must contain llama-server" >&2
+        exit 1
+    fi
+    mkdir -p "$APP/Contents/Resources/bin"
+    for item in "$TOSH_LLAMA_MC_DIR/"*(N); do
+        base="${item##*/}"
+        case "$base" in
+            llama-*|lib*.dylib|libggml*.so|cuda-backends|LICENSE|NOTICE.md|licenses|BUILD-INFO|RELEASE-VERSION|test-backend-ops)
+                if [ -L "$item" ]; then
+                    cp -P "$item" "$APP/Contents/Resources/bin/$base"
+                else
+                    ditto "$item" "$APP/Contents/Resources/bin/$base"
+                fi
+                ;;
+        esac
+    done
+elif [ -x "$LLAMA_STATIC/llama-server" ]; then
     if [ ! -d "$LLAMA_STATIC/kernels" ]; then
         echo "ERROR: the precompiled kernels/ metal libraries are required; rebuild the engines" >&2
         exit 1
@@ -160,9 +179,18 @@ cp Assets/model-icons/*.webp Assets/model-icons/sources.json "$APP/Contents/Reso
 [ -f Assets/settings-guide-light.jpg ] && cp Assets/settings-guide-light.jpg "$APP/Contents/Resources/settings-guide-light.jpg"
 
 
-# Image generation engine (stable-diffusion.cpp; optional)
+# Image generation engine (stable-diffusion.cpp; optional).
+# Prefer the dual Metal+CUDA engine (bin-image-mc) when present; fall back to Metal-only (bin-image).
+IMAGE_MC="vendor/stable-diffusion.cpp/build-cuda/bin"
 IMAGE_STATIC="vendor/stable-diffusion.cpp/build-static/bin"
-if [ -x "$IMAGE_STATIC/sd-cli" ]; then
+if [ -x "$IMAGE_MC/sd-cli" ]; then
+    mkdir -p "$APP/Contents/Resources/bin-image-mc"
+    cp "$IMAGE_MC/sd-cli" "$APP/Contents/Resources/bin-image-mc/"
+    for f in default.metallib ggml-metal.metal ggml-common.h ggml-metal-impl.h; do
+        [ -f "$IMAGE_MC/$f" ] && cp "$IMAGE_MC/$f" "$APP/Contents/Resources/bin-image-mc/"
+    done
+    echo "bundled Metal+CUDA image generation engine"
+elif [ -x "$IMAGE_STATIC/sd-cli" ]; then
     if [ ! -f "$IMAGE_STATIC/default.metallib" ]; then
         echo "ERROR: image-engine default.metallib is required; rebuild the engines" >&2
         exit 1
@@ -173,8 +201,17 @@ if [ -x "$IMAGE_STATIC/sd-cli" ]; then
     echo "bundled image generation engine"
 fi
 
+# Speech-to-text engine (whisper.cpp; optional).
+# Prefer the dual Metal+CUDA pair (bin-audio-mc) when both halves are present; fall back to Metal-only (bin-audio).
+WHISPER_MC="vendor/whisper.cpp/build-cuda/bin"
 WHISPER_STATIC="vendor/whisper.cpp/build-static/bin"
-if [ -x "$WHISPER_STATIC/whisper-cli" ]; then
+if [ -x "$WHISPER_MC/whisper-cli" ] && [ -x "$WHISPER_MC/whisper-server" ]; then
+    mkdir -p "$APP/Contents/Resources/bin-audio-mc"
+    cp "$WHISPER_MC/whisper-cli" "$WHISPER_MC/whisper-server" \
+       "$APP/Contents/Resources/bin-audio-mc/"
+    [ -f "$WHISPER_MC/default.metallib" ] && cp "$WHISPER_MC/default.metallib" "$APP/Contents/Resources/bin-audio-mc/"
+    echo "bundled Metal+CUDA Whisper.cpp speech-to-text engine"
+elif [ -x "$WHISPER_STATIC/whisper-cli" ]; then
     if [ ! -x "$WHISPER_STATIC/whisper-server" ]; then
         echo "ERROR: whisper-server is required for the always-loaded speech mode; rebuild the engines" >&2
         exit 1
@@ -233,7 +270,7 @@ if [ "$APP_NAME" != ToshLLM ]; then
         -c "Add :TOSHProductVersion string $PRODUCT_VERSION" "$PLIST"
     echo "identity: $APP_NAME ($BUNDLE_ID) $PRODUCT_VERSION, built on ToshLLM $VERSION"
 fi
-if [ "$TOSH_UPDATES" = 0 ]; then
+if [ "${TOSH_UPDATES:-}" = 0 ]; then
     /usr/libexec/PlistBuddy -c "Add :TOSHUpdatesDisabled bool true" "$PLIST"
     echo "in-app updates: off"
 fi
@@ -274,11 +311,14 @@ fi
 
 # a binary built for a newer macOS than the app's floor fails to launch on the testers'
 # systems with a dyld symbol error, and only there, so refuse to package it
-for exe in "$APP/Contents/Resources/bin/"* "$APP/Contents/Resources/bin-image/"* "$APP/Contents/Resources/bin-audio/"* \
-           "$APP/Contents/Resources/tosh-sympy/python/bin/python3" \
+for exe in "$APP/Contents/Resources/bin/"**/*(.N) \
+           "$APP/Contents/Resources/bin-image/"*(.N) "$APP/Contents/Resources/bin-audio/"*(.N) \
+           "$APP/Contents/Resources/bin-image-mc/"*(.N) "$APP/Contents/Resources/bin-audio-mc/"*(.N) \
+           "$APP/Contents/Resources/tosh-sympy/python/bin/python3"(.N) \
            "$APP/Contents/Resources/tosh-sympy/"**/*.(so|dylib)(.N); do
     [ -f "$exe" ] || continue
-    case "$exe" in *.metallib) continue;; esac
+    # shader sources and headers ship next to the MC sd-cli; not binaries
+    case "$exe" in *.metallib|*.metal|*.h) continue;; esac
     minos=$(otool -l "$exe" 2>/dev/null | awk '/LC_BUILD_VERSION/{f=1} f&&/^ *minos/{print $2; exit}')
     [ -z "$minos" ] && continue
     if [ "${minos%%.*}" -gt 14 ]; then
@@ -287,9 +327,22 @@ for exe in "$APP/Contents/Resources/bin/"* "$APP/Contents/Resources/bin-image/"*
     fi
 done
 
-[ -x "$APP/Contents/Resources/bin/llama-server" ] && codesign --force -s - "$APP/Contents/Resources/bin/"*(.)
-[ -x "$APP/Contents/Resources/bin-image/sd-cli" ] && codesign --force -s - "$APP/Contents/Resources/bin-image/"*
-[ -x "$APP/Contents/Resources/bin-audio/whisper-cli" ] && codesign --force -s - "$APP/Contents/Resources/bin-audio/"*
+if [ -d "$APP/Contents/Resources/bin" ]; then
+    macho_bins=()
+    for f in "$APP/Contents/Resources/bin/"**/*(.N); do
+        case "$(file -b "$f")" in
+            *Mach-O*) macho_bins+=("$f") ;;
+        esac
+    done
+    [ ${#macho_bins[@]} -gt 0 ] && codesign --force -s - "${macho_bins[@]}"
+fi
+[ -x "$APP/Contents/Resources/bin-image/sd-cli" ] && codesign --force -s - "$APP/Contents/Resources/bin-image/"*(.N)
+[ -x "$APP/Contents/Resources/bin-audio/whisper-cli" ] && codesign --force -s - "$APP/Contents/Resources/bin-audio/"*(.N)
+# MC dirs: sign only the executables (bin-image-mc also carries shader sources/headers)
+[ -x "$APP/Contents/Resources/bin-image-mc/sd-cli" ] && codesign --force -s - "$APP/Contents/Resources/bin-image-mc/sd-cli"
+for w in whisper-cli whisper-server; do
+    [ -x "$APP/Contents/Resources/bin-audio-mc/$w" ] && codesign --force -s - "$APP/Contents/Resources/bin-audio-mc/$w"
+done
 if [ -x "$APP/Contents/Resources/tosh-sympy/python/bin/python3" ]; then
     # NumPy and SciPy are made of extension modules and libraries: each is a Mach-O that needs its own signature
     codesign --force -s - "$APP/Contents/Resources/tosh-sympy/"**/*.(so|dylib)(.N) \

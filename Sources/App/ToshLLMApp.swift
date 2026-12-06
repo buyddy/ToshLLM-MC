@@ -137,6 +137,7 @@ struct ToshLLMApp: App {
                 .tint(AppTheme.accent(appAccentRaw))
                 .frame(minWidth: 760, minHeight: 540)
                 .task {
+                    guard UpdateChecker.appUpdatesEnabled else { return }
                     await obj.updates.check()
                     obj.updates.startPeriodicChecks()
                 }

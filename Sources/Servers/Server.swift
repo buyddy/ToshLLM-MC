@@ -23,7 +23,18 @@ struct GPUDevice: Identifiable, Hashable {
     var peerCount: Int = 0
     /// Metal exposes bf16 only from the Metal 3 family up; older cards abort on a bf16 weight.
     var supportsBF16: Bool = true
+    /// Which stack produced this entry. Defaults to Metal so existing call sites
+    /// and persisted profiles keep working; CUDA cards carry ids >= 1000.
+    var backend: GPUBackend = .metal
+    /// Firmware socket of a CUDA card (`tinygpu-fw-server`), nil for Metal.
+    var firmwareSocketPath: String? = nil
+    /// Driver-reported architecture string (e.g. "GA102 (sm_86)"), when available.
+    var reportedArchitecture: String? = nil
     var id: Int { index }
+    var isCUDA: Bool { backend == .cuda }
+    var isMetalDevice: Bool { backend == .metal }
+    var pickerName: String { isCUDA ? "\(name) (CUDA)" : name }
+    var backendLabel: String { isCUDA ? "CUDA" : "#\(index)" }
     /// Rounded, since Metal reports a working set a little off the nominal size.
     var vramGB: Int { Int((Double(vramMB) / 1024).rounded()) }
 }
@@ -164,7 +175,66 @@ struct ServerSettings {
 
     /// One model served across several GPUs, either by the all/N toggle or by an
     /// explicit selection of at least two cards.
-    var isSplitting: Bool { multiGPU || gpuList.count >= 2 }
+    var isSplitting: Bool { !requestsCUDA && (multiGPU || gpuList.count >= 2) }
+
+    var requestsCUDA: Bool {
+        CUDAGPUIdentity.isCUDAID(gpuIndex) || gpuList.contains(where: CUDAGPUIdentity.isCUDAID)
+    }
+
+    var llmUnavailableMessage: String {
+        guard requestsCUDA else { return "llama-server not found at the configured path." }
+        if gpuList.count > 1 { return "Select one CUDA GPU, or use a split across Metal GPUs." }
+        return CUDAJobRouting.cudaUnavailableNote
+    }
+
+    private var cudaDevice: GPUDevice? {
+        guard gpuList.count <= 1 else { return nil }
+        return CUDAJobRouting.selectedDevice(gpuList.first ?? gpuIndex)
+    }
+
+    func llmLaunch(tool: String, arguments: [String], overrides: [String: String?] = [:])
+        -> (binary: String, arguments: [String], environment: [String: String])? {
+        var env = tool == "llama-bench" ? benchmarkEnvironment : environment
+        for (key, value) in overrides { env[key] = value }
+
+        if requestsCUDA {
+            guard let device = cudaDevice,
+                  var cudaEnv = CUDAJobRouting.environment(for: device, base: env),
+                  let engine = CUDAJobRouting.llama(for: device, preferred: serverBinary, tool: tool)
+            else { return nil }
+
+            cudaEnv["GGML_BACKEND_PATH"] = engine.plugin
+            cudaEnv.removeValue(forKey: "LLAMA_ARG_DEVICE")
+            var selectedArgs: [String] = []
+            var skipValue = false
+            for argument in arguments {
+                if skipValue {
+                    skipValue = false
+                } else if argument == "--device" || argument == "-dev" {
+                    skipValue = true
+                } else if !argument.hasPrefix("--device=") && !argument.hasPrefix("-dev=") {
+                    selectedArgs.append(argument)
+                }
+            }
+            if tool != "test-backend-ops" {
+                selectedArgs += ["--device", "CUDA0"]
+            }
+            return (engine.binary, selectedArgs, cudaEnv)
+        }
+
+        let binary = tool == "llama-server" ? serverBinary : URL(fileURLWithPath: serverBinary)
+            .deletingLastPathComponent().appendingPathComponent(tool).path
+        guard FileManager.default.isExecutableFile(atPath: binary) else { return nil }
+
+        if tool == "llama-server", (serverBinary as NSString).lastPathComponent == "llama-server-mc",
+           gpuIndex >= 0 || isSplitting {
+            // Physical Metal indices are already pinned in the environment. The
+            // wrapper's Metal backend names its selected slots sequentially.
+            let count = isSplitting ? splitDeviceCount : 1
+            env["IMC_DEVICE"] = (0..<count).map { "MTL\($0)" }.joined(separator: ",")
+        }
+        return (binary, arguments, env)
+    }
     /// Guards against a stale or hand-edited value: llama.cpp only takes these two,
     /// and a tensor split the model cannot take falls back instead of aborting.
     var effectiveSplitMode: String {
@@ -180,9 +250,10 @@ struct ServerSettings {
 
     /// GPUs the split will span, matching how the launch environment picks them.
     var splitDeviceCount: Int {
+        guard !requestsCUDA else { return 1 }
         if gpuList.count >= 2 { return gpuList.count }
         guard multiGPU else { return 1 }
-        let gpus = ServerController.availableGPUs()
+        let gpus = ServerController.availableGPUs().filter(\.isMetalDevice)
         let discrete = gpus.filter { !$0.isIntegrated }.count
         let limit = discrete > 0 ? discrete : gpus.count
         return max(2, multiGPUCount > 0 ? min(multiGPUCount, limit) : limit)
@@ -289,6 +360,87 @@ struct ServerSettings {
         (cacheTypeV.hasPrefix("turbo") && cacheTypeK == "q4_0")
     }
 
+    static let manualContextPresets: [Int] = [4096, 8192, 16384, 32768, 65536, 131072, 262144]
+
+    static func contextPresetValues(currentContext: Int, automatic: Bool) -> [Int] {
+        guard !automatic, currentContext > 0, !manualContextPresets.contains(currentContext) else {
+            return manualContextPresets
+        }
+        return (manualContextPresets + [currentContext]).sorted()
+    }
+
+    static func hasValidCLIAPIKey(in tokens: [String]) -> Bool {
+        var index = 0
+        while index < tokens.count {
+            let token = tokens[index]
+            if token == "--api-key" || token == "--api-key-file" {
+                if index + 1 < tokens.count,
+                   !tokens[index + 1].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return true
+                }
+                index += 2
+                continue
+            }
+            if let eq = token.firstIndex(of: "=") {
+                let flag = token[..<eq]
+                let value = token[token.index(after: eq)...]
+                if (flag == "--api-key" || flag == "--api-key-file"),
+                   !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return true
+                }
+            }
+            index += 1
+        }
+        return false
+    }
+
+    static func cliEnablesToolsOrProxy(in tokens: [String]) -> Bool {
+        var index = 0
+        while index < tokens.count {
+            let token = tokens[index]
+            if token == "--ui-mcp-proxy" {
+                return true
+            }
+            if token == "--tools" {
+                if index + 1 < tokens.count {
+                    let next = tokens[index + 1].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if !next.isEmpty && next != "none" {
+                        return true
+                    }
+                    index += 2
+                    continue
+                }
+                return true
+            }
+            if token.hasPrefix("--tools=") {
+                let value = token.dropFirst("--tools=".count)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                if !value.isEmpty && value != "none" {
+                    return true
+                }
+            }
+            index += 1
+        }
+        return false
+    }
+
+    var requiresAPIKeyForLAN: Bool {
+        uiMcpProxy || agentToolsEnabled || Self.cliEnablesToolsOrProxy(in: extraArgTokens.cli)
+    }
+
+    var hasEffectiveAPIKey: Bool {
+        apiKeyEnabled || Self.hasValidCLIAPIKey(in: extraArgTokens.cli)
+    }
+
+    var localNetworkFallbackToLoopback: Bool {
+        localNetworkDiscovery && requiresAPIKeyForLAN && !hasEffectiveAPIKey
+    }
+
+    var effectiveLocalNetworkDiscovery: Bool {
+        localNetworkDiscovery && !localNetworkFallbackToLoopback
+    }
+
     var arguments: [String] {
         if routerMode { return routerArguments }
         // Quantized KV requires FA, so it stays forced. Elsewhere the AMD kernel rides
@@ -300,7 +452,7 @@ struct ServerSettings {
             "-c", String(ctx),
             "-t", String(threads),
             "-fa", faValue,
-            "--host", localNetworkDiscovery ? "0.0.0.0" : "127.0.0.1",
+            "--host", effectiveLocalNetworkDiscovery ? "0.0.0.0" : "127.0.0.1",
             "--port", String(port),
         ] + fitTargetArguments
         // under the plan the engine picks offload and batch; by hand, Full GPU offloads nothing
@@ -454,7 +606,7 @@ struct ServerSettings {
             "--models-preset", Self.routerPresetPath(port: port).path,
             "--models-max", String(routerModelsMax),
             "--models-autoload",
-            "--host", localNetworkDiscovery ? "0.0.0.0" : "127.0.0.1",
+            "--host", effectiveLocalNetworkDiscovery ? "0.0.0.0" : "127.0.0.1",
             "--port", String(port),
         ]
         args.append("--metrics")
@@ -778,7 +930,8 @@ struct ServerSettings {
     /// Human-readable name of the GPU a run actually used, for the benchmark
     /// record. Resolves the macOS-picked default to its real device name.
     var gpuLabel: String {
-        let gpus = ServerController.availableGPUs()
+        if requestsCUDA { return cudaDevice?.name ?? "CUDA GPU unavailable" }
+        let gpus = ServerController.availableGPUs().filter(\.isMetalDevice)
         // Only the non-default mode is named, so old records stay comparable.
         let mode = effectiveSplitMode == "tensor" ? " · tensor" : ""
         if gpuList.count >= 2 { return "Split · \(gpuList.count) GPUs\(mode)" }
@@ -839,8 +992,10 @@ struct ServerSettings {
         if vramReserveMB > 0 { env["GGML_METAL_VRAM_RESERVE_MB"] = String(vramReserveMB) }
         // Physical GPU selection (consumed by the patched Metal backend, which maps
         // these to MTLCopyAllDevices() — the same order as the app's GPU picker).
-        let gpus = ServerController.availableGPUs()
-        if gpuList.count >= 2 {
+        let gpus = ServerController.availableGPUs().filter(\.isMetalDevice)
+        if requestsCUDA {
+            // The CUDA launch configures its own device and plugin.
+        } else if gpuList.count >= 2 {
             // Split across exactly these GPUs; slot i maps to the i-th listed index.
             env["GGML_METAL_DEVICE_LIST"] = gpuList.map(String.init).joined(separator: ",")
         } else if multiGPU {
@@ -851,8 +1006,8 @@ struct ServerSettings {
             let limit = discrete > 0 ? discrete : gpus.count
             let n = multiGPUCount > 0 ? min(multiGPUCount, limit) : limit
             env["GGML_METAL_DEVICES"] = String(max(2, n))
-        } else if gpuIndex >= 0 {
-            // Pin the engine to one physical GPU by index.
+        } else if gpuIndex >= 0, gpus.contains(where: { $0.index == gpuIndex }) {
+            // Pin the engine to a currently selectable physical GPU.
             env["GGML_METAL_DEVICE_INDEX"] = String(gpuIndex)
         }
         // The backend forces shared buffers for external GPUs, which streams weights
@@ -1902,19 +2057,22 @@ final class ServerController: ObservableObject {
         }
         // Real inference backend, read from the engine's startup log (a custom
         // external build may use Vulkan instead of the bundled Metal engine).
-        let backend = log.range(of: "vulkan", options: .caseInsensitive) != nil ? "Vulkan" : "Metal"
+        let backend = launchedSettings?.requestsCUDA == true ? "CUDA"
+            : (log.range(of: "vulkan", options: .caseInsensitive) != nil ? "Vulkan" : "Metal")
         items.append(URLQueryItem(name: "backend", value: backend))
         comps.queryItems = items
         return comps.url!
     }
 
     /// Cached: the UI reads this from view bodies, and MTLCopyAllDevices() is far
-    /// too expensive to run on every render.
+    /// too expensive to run on every render. Enumerates every Metal device first
+    /// (the patched engine maps picker indices onto that same order), filters
+    /// Intel iGPUs afterwards, then appends CUDA cards from TinyGPUDiscovery.
     nonisolated static func availableGPUs(rescan: Bool = false) -> [GPUDevice] {
         gpuCacheLock.lock()
         defer { gpuCacheLock.unlock() }
         if !rescan, let cached = cachedGPUs { return cached }
-        let devices = MTLCopyAllDevices().enumerated().map { i, dev in
+        let metal = MTLCopyAllDevices().enumerated().map { i, dev in
             GPUDevice(index: i, name: dev.name,
                       vramMB: Int(dev.recommendedMaxWorkingSetSize / 1_048_576),
                       isExternal: dev.location == .external,
@@ -1923,8 +2081,19 @@ final class ServerController: ObservableObject {
                       peerCount: Int(dev.peerCount),
                       supportsBF16: dev.supportsFamily(.metal3))
         }
+        // The CUDA probe is cached inside TinyGPUDiscovery; it only runs a
+        // subprocess on the first call or an explicit rescan, never per render.
+        let devices = GPUCatalog.merged(metal: metal, cudaCards: TinyGPUDiscovery.cards(rescan: rescan))
         cachedGPUs = devices
         return devices
+    }
+
+    /// Drops the picker catalog so the next `availableGPUs` re-enumerates and
+    /// re-probes CUDA cards. Used by the dashboard's Rescan button.
+    nonisolated static func invalidateCatalog() {
+        gpuCacheLock.lock()
+        cachedGPUs = nil
+        gpuCacheLock.unlock()
     }
 
     nonisolated(unsafe) private static var cachedGPUs: [GPUDevice]?
@@ -1945,8 +2114,8 @@ final class ServerController: ObservableObject {
 
     func start(_ settings: ServerSettings) {
         guard state == .stopped || isFailed else { return }
-        guard FileManager.default.fileExists(atPath: settings.serverBinary) else {
-            state = .failed("No existe el binario llama-server en la ruta configurada")
+        guard settings.llmLaunch(tool: "llama-server", arguments: []) != nil else {
+            state = .failed(settings.llmUnavailableMessage)
             return
         }
         if settings.routerMode {
@@ -2008,7 +2177,7 @@ final class ServerController: ObservableObject {
         genHistory = []
         requestCount = 0
         currentPort = settings.port
-        discoveryEnabled = settings.localNetworkDiscovery
+        discoveryEnabled = settings.effectiveLocalNetworkDiscovery
         stopDiscovery()
         state = .starting
         startedAt = nil
@@ -2154,6 +2323,9 @@ final class ServerController: ObservableObject {
         if settings.tensorSplitDowngraded {
             gpuSel += " (tensor needs \(settings.splitDeviceCount) way split of experts this model only divides \(settings.tensorSplitLimit ?? 1) ways)"
         }
+        let fallbackNote = settings.localNetworkFallbackToLoopback
+            ? "\n note   : LAN discovery fell back to 127.0.0.1 (UI MCP proxy / tools require an API key for 0.0.0.0)"
+            : ""
         return """
         ========================================================
          ToshLLM \(AppInfo.version) — server start (\(ServerSettings.isAppleSilicon ? "arm64" : "x86_64")\(AppInfo.isNoAVX2 ? " · no-AVX2 build" : ""))
@@ -2165,7 +2337,7 @@ final class ServerController: ObservableObject {
          settings: ngl=\(settings.nglArgument) \(moeLine) ctx=\(settings.ctx) fa=\(settings.flashAttn)\(kvLine) cacheRAM=\(settings.cacheRAM)
          dflash : \(settings.routerMode ? "per-model router plan" : settings.dflashPlanSummary)
          env: \(envLine)
-         args: \(redact(settings.arguments).joined(separator: " "))
+         args: \(redact(settings.arguments).joined(separator: " "))\(fallbackNote)
         ========================================================
 
         """
@@ -2188,14 +2360,18 @@ final class ServerController: ObservableObject {
         prewarmActive = !settings.routerMode && settings.persistCache && settings.effectiveFaAmd
             && !settings.visionLoaded && !ServerSettings.modelUsesMTP(at: settings.modelPath)
 
+        guard let launch = settings.llmLaunch(tool: "llama-server", arguments: settings.arguments) else {
+            state = .failed(settings.llmUnavailableMessage)
+            return
+        }
         let p = Process()
-        p.executableURL = URL(fileURLWithPath: settings.serverBinary)
-        var args = settings.arguments
+        p.executableURL = URL(fileURLWithPath: launch.binary)
+        var args = launch.arguments
         if retryWithoutMmproj, let i = args.firstIndex(of: "--mmproj") {
             args.removeSubrange(i ..< min(i + 2, args.count))   // drop "--mmproj <path>"
         }
         p.arguments = args
-        p.environment = settings.environment
+        p.environment = launch.environment
         launchedSettings = settings
         activeDflashModelPath = args.contains("draft-dflash") ? settings.modelPath : nil
         dflashAcceptance = nil

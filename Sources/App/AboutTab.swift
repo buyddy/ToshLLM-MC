@@ -7,7 +7,7 @@ import SwiftUI
 // MARK: - About
 
 enum AppInfo {
-    static let version = "0.88.2"
+    static let version = "0.88.3"
     /// True for the pre-AVX2 legacy build (Info.plist TOSHNoAVX2). Kept on its own
     /// update channel so it never pulls an AVX2 DMG that would SIGILL on those CPUs.
     static let isNoAVX2 = Bundle.main.object(forInfoDictionaryKey: "TOSHNoAVX2") as? Bool ?? false
@@ -82,7 +82,7 @@ struct AboutView: View {
                         Text(versionLine)
                             .font(.system(size: 14, weight: .medium))
                             .foregroundStyle(.secondary)
-                        updateBadge
+                        if AppInfo.updatesEnabled { updateBadge }
                     }
                     Text(loc.t("Modelos de lenguaje locales con aceleración Metal en Macs Intel con GPU AMD.",
                                "Local language models with Metal acceleration on Intel Macs with AMD GPUs."))
@@ -94,7 +94,7 @@ struct AboutView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(3)
                     HStack(spacing: 9) {
-                        updateButton
+                        if UpdateChecker.appUpdatesEnabled { updateButton }
                         Button {
                             showNotes = true
                         } label: {

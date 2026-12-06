@@ -19,6 +19,7 @@ struct ImageControls: View {
     @AppStorage(SettingsKeys.imageStudioMode) private var studioModeRaw = ImageStudioMode.create.rawValue
     @AppStorage(SettingsKeys.upscalerFlavor) private var upscalerFlavor = ImageUpscaler.Flavor.photo.rawValue
     @AppStorage(SettingsKeys.upscalerScale) private var upscalerScale = ImageUpscaler.Scale.x4.rawValue
+    @AppStorage(SettingsKeys.upscalerGPU) private var upscalerGPU = -1
     @AppStorage(SettingsKeys.upscalerCustomModel) private var upscalerCustom = ""
 
     private var scale: ImageUpscaler.Scale {
@@ -38,7 +39,7 @@ struct ImageControls: View {
             return
         }
         upscaler.upscale(sources: urls, flavor: flavor, customPath: upscalerCustom,
-                         scale: scale, models: models, gpuIndex: -1)
+                         scale: scale, models: models, gpuIndex: upscalerGPU)
     }
 
     private func pickCustomModel() {
@@ -154,6 +155,15 @@ struct ImageControls: View {
                     .pickerStyle(.segmented).labelsHidden()
                     .help(loc.t("El motor solo carga modelos ×4, así que el ×2 escala y remuestrea a la mitad.",
                                 "The engine only loads 4x models, so x2 upscales and resamples to half."))
+                }
+                if !ServerController.availableGPUs().isEmpty {
+                    Picker("GPU", selection: $upscalerGPU) {
+                        Text(loc.t("Automática", "Automatic")).tag(-1)
+                        ForEach(ServerController.availableGPUs()) { gpu in
+                            Text(gpu.pickerName).tag(gpu.index)
+                        }
+                    }
+                    .disabled(upscaler.isBusy)
                 }
             }
 
@@ -324,11 +334,11 @@ struct ImageControls: View {
 
     private var serverGPUOverlap: Bool {
         guard !ServerSettings.isAppleSilicon else { return false }
-        guard hardware.gpus.count > 1 else { return true }
+        guard ServerController.availableGPUs().count > 1 else { return true }
         let s = server.effectiveSettings()
         if s.multiGPU || s.gpuIndex < 0 { return true }
         return pool.configs.contains {
-            $0.gpuIndex == s.gpuIndex || $0.auxGPU(gpuCount: hardware.gpus.count) == s.gpuIndex
+            $0.gpuIndex == s.gpuIndex || $0.auxGPU(gpuCount: ServerController.availableGPUs().count) == s.gpuIndex
         }
     }
 
@@ -336,7 +346,7 @@ struct ImageControls: View {
         guard pool.configs.count > 1, !ServerSettings.isAppleSilicon else { return false }
         let all = pool.configs.flatMap { c -> [Int] in
             var g = [c.gpuIndex]
-            if let aux = c.auxGPU(gpuCount: hardware.gpus.count) { g.append(aux) }
+            if let aux = c.auxGPU(gpuCount: ServerController.availableGPUs().count) { g.append(aux) }
             return g
         }
         return Set(all).count < all.count
@@ -361,8 +371,8 @@ struct ImageControls: View {
                 Text(loc.t("Instancia %@", "Instance %@", "\(n)")).font(.callout.weight(.medium))
                 Text(model.name).font(.caption).foregroundStyle(.secondary)
                     .lineLimit(1).truncationMode(.middle)
-                if hardware.gpus.count > 1, c.gpuIndex < hardware.gpus.count {
-                    Text(hardware.gpus[c.gpuIndex].name)
+                if let device = ServerController.availableGPUs().first(where: { $0.index == c.gpuIndex }) {
+                    Text(device.pickerName)
                         .font(.caption2).foregroundStyle(.tertiary)
                         .lineLimit(1).truncationMode(.middle)
                 }
@@ -379,7 +389,7 @@ struct ImageControls: View {
     private func runnable(_ c: ImageInstanceConfig) -> Bool {
         let model = c.resolvedModel(for: hardware)
         let v = ImageControls.vram(of: c.gpuIndex)
-        let aux = c.auxGPU(gpuCount: hardware.gpus.count)
+        let aux = c.auxGPU(gpuCount: ServerController.availableGPUs().count)
         let (w, h) = c.dimensions
         return ImageGenerator.installed(model, in: models)
             && !pool.effectivePrompt(for: c).isEmpty
@@ -390,8 +400,9 @@ struct ImageControls: View {
 
     /// VRAM of a specific GPU slot, for per-instance fit checks.
     static func vram(of index: Int) -> Double {
-        index >= 0 && index < hardware.gpus.count
-            ? Double(hardware.gpus[index].vramMB) / 1024 : hardware.vramGB
+        let device = ServerController.availableGPUs().first { $0.index == index }
+            ?? CUDAJobRouting.metalDevice(index)
+        return Double(device?.vramMB ?? 0) / 1024
     }
 
     @ViewBuilder private var generateButton: some View {
@@ -412,7 +423,7 @@ struct ImageControls: View {
                         width: w, height: h, steps: c.steps,
                         seed: c.seed, format: c.formatValue, offloadToCPU: c.offloadCPU,
                         gpuIndex: c.gpuIndex,
-                        auxGPUIndex: c.auxGPU(gpuCount: hardware.gpus.count) ?? -1,
+                        auxGPUIndex: c.auxGPU(gpuCount: ServerController.availableGPUs().count) ?? -1,
                         initImagePath: c.initImagePath, maskPath: c.maskPath,
                         strength: c.strength, referenceImagePaths: c.referenceImagePaths,
                         fastMode: c.fastModeValue)
@@ -470,8 +481,10 @@ struct QueueFeedView: View {
                                               count: running.count,
                                               icon: "gearshape.2")
                             ForEach(running) { c in
-                                progressRow(pool.generator(for: c.id),
-                                            instanceLabel: pool.instanceLabel(for: c.id))
+                                ObservedImageGenerator(generator: pool.generator(for: c.id)) { gen in
+                                    progressRow(gen,
+                                                instanceLabel: pool.instanceLabel(for: c.id))
+                                }
                             }
                         }
 
@@ -672,7 +685,10 @@ struct QueueFeedView: View {
 
     private func progressRow(_ gen: ImageGenerator, instanceLabel: String?) -> some View {
         HStack(alignment: .top, spacing: 12) {
-            ProgressView().controlSize(.small)
+            Image(systemName: "sparkles")
+                .font(.callout)
+                .foregroundStyle(Color.appAccent)
+                .frame(width: 16, height: 16)
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 6) {
                     Text(gen.lastPrompt.isEmpty ? loc.t("Generando…", "Generating…") : gen.lastPrompt)
@@ -688,8 +704,8 @@ struct QueueFeedView: View {
                         Text(loc.t("~%@s", "~%@s", "\(eta)")).font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary)
                     }
                 }
-                ProgressView(value: gen.progress > 0 ? gen.progress : nil)
-                    .progressViewStyle(.linear).frame(maxWidth: 240)
+                ImageGenerationProgressBar(progress: gen.progress)
+                    .frame(maxWidth: 240)
             }
             Spacer()
         }
@@ -876,7 +892,7 @@ struct ImageInstanceForm: View {
     private var model: ImageGenModel { cfg.resolvedModel(for: hardware) }
     private var installed: Bool { ImageGenerator.installed(model, in: models) }
     private var targetVRAM: Double { ImageControls.vram(of: cfg.gpuIndex) }
-    private var auxGPU: Int? { cfg.auxGPU(gpuCount: hardware.gpus.count) }
+    private var auxGPU: Int? { cfg.auxGPU(gpuCount: ServerController.availableGPUs().count) }
     private var modelFitsGPU: Bool {
         model.fitsGPU(mainVRAM: targetVRAM, auxVRAM: auxGPU.map { ImageControls.vram(of: $0) })
     }
@@ -1290,32 +1306,34 @@ struct ImageInstanceForm: View {
                     ForEach(baseSizes, id: \.self) { Text("\($0) px").tag($0) }
                 }.labelsHidden().frame(width: 96, alignment: .trailing)
             }
-            if !hardware.gpus.isEmpty {
+            if !ServerController.availableGPUs().isEmpty {
                 row("GPU",
                     loc.t("GPU que hará la generación de esta instancia.",
                           "GPU that runs this instance's generation.")) {
-                    if hardware.gpus.count > 1 {
+                    if ServerController.availableGPUs().count > 1
+                        || ServerController.availableGPUs().contains(where: \.isCUDA) {
                         Picker("", selection: $cfg.gpuIndex) {
-                            ForEach(Array(hardware.gpus.enumerated()), id: \.offset) { i, g in
-                                Text(g.name).tag(i)
+                            ForEach(ServerController.availableGPUs()) { gpu in
+                                Text(gpu.pickerName).tag(gpu.index)
                             }
                         }.labelsHidden().frame(width: 140, alignment: .trailing)
                     } else {
                         // A single GPU: show which one, without a redundant picker.
-                        Text(hardware.gpus[0].name)
+                        Text(ServerController.availableGPUs()[0].name)
                             .font(.callout).foregroundStyle(.secondary)
                             .lineLimit(1).truncationMode(.tail).frame(width: 140, alignment: .trailing)
                     }
                 }
             }
-            if hardware.gpus.count > 1 {
+            if !CUDAGPUIdentity.isCUDAID(cfg.gpuIndex),
+               ServerController.availableGPUs().filter(\.isMetalDevice).count > 1 {
                 row(loc.t("Encoder/VAE en GPU", "Encoder/VAE on GPU"),
                     loc.t("Manda el text-encoder y el VAE a otra GPU y deja esta libre para el modelo de difusión: caben modelos más grandes o imágenes mayores.",
                           "Moves the text encoder and VAE to another GPU, leaving this one to the diffusion model: bigger models or larger frames fit.")) {
                     Picker("", selection: $cfg.auxGPUIndex) {
                         Text(loc.t("Misma GPU", "Same GPU")).tag(-1)
-                        ForEach(Array(hardware.gpus.enumerated()), id: \.offset) { i, g in
-                            if i != cfg.gpuIndex { Text(g.name).tag(i) }
+                        ForEach(ServerController.availableGPUs().filter(\.isMetalDevice)) { gpu in
+                            if gpu.index != cfg.gpuIndex { Text(gpu.name).tag(gpu.index) }
                         }
                     }.labelsHidden().frame(width: 140, alignment: .trailing)
                     .onChange(of: cfg.gpuIndex) {
@@ -1493,6 +1511,43 @@ private func imageFailureText(_ raw: String, _ loc: Localizer) -> String {
     }
 }
 
+/// Isolates per-generator updates from parent form and gallery hosts.
+private struct ObservedImageGenerator<Content: View>: View {
+    @ObservedObject var generator: ImageGenerator
+    @ViewBuilder let content: (ImageGenerator) -> Content
+
+    var body: some View {
+        content(generator)
+    }
+}
+
+/// Static-height Capsule bar avoiding AppKit NSProgressIndicator layout passes.
+private struct ImageGenerationProgressBar: View {
+    let progress: Double
+    @EnvironmentObject private var loc: Localizer
+
+    private var clampedProgress: Double {
+        min(max(progress, 0), 1)
+    }
+
+    var body: some View {
+        Capsule()
+            .fill(.quaternary)
+            .frame(height: 4)
+            .overlay(alignment: .leading) {
+                GeometryReader { geometry in
+                    Capsule()
+                        .fill(Color.appAccent)
+                        .frame(width: max(0, geometry.size.width * clampedProgress), height: 4)
+                }
+            }
+            .clipShape(Capsule())
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(loc.t("Progreso", "Progress"))
+            .accessibilityValue("\(Int(clampedProgress * 100))%")
+    }
+}
+
 /// Observes one generator directly so each latent preview repaints immediately.
 private struct ImageGenerationThumbnail: View {
     @ObservedObject var generator: ImageGenerator
@@ -1522,7 +1577,9 @@ private struct ImageGenerationThumbnail: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
-                    ProgressView().controlSize(.mini)
+                    Image(systemName: "sparkles")
+                        .font(.caption2)
+                        .foregroundStyle(Color.appAccent)
                     Text(stageTitle)
                         .font(.caption.weight(.semibold))
                         .lineLimit(1)
@@ -1531,9 +1588,7 @@ private struct ImageGenerationThumbnail: View {
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(.secondary)
                 }
-                ProgressView(value: generator.progress)
-                    .progressViewStyle(.linear)
-                    .tint(.appAccent)
+                ImageGenerationProgressBar(progress: generator.progress)
                 HStack(spacing: 5) {
                     Text(label).lineLimit(1)
                     Spacer(minLength: 4)
@@ -1794,12 +1849,16 @@ struct ImageCanvas: View {
 
     @ViewBuilder private var generationOverlay: some View {
         if let active = busyGenerators.first {
-            generationStatus(active.generator,
-                             label: active.label,
-                             title: busyGenerators.count > 1
-                                ? loc.t("Generando %@ imágenes", "Generating %@ images", "\(busyGenerators.count)")
-                                : loc.t("Generando otra imagen", "Generating another image"),
-                             width: 230)
+            let count = busyGenerators.count
+            ObservedImageGenerator(generator: active.generator) { generator in
+                generationStatus(generator,
+                                 label: active.label,
+                                 title: count > 1
+                                    ? loc.t("Generando %@ imágenes", "Generating %@ images", "\(count)")
+                                    : loc.t("Generando otra imagen", "Generating another image"),
+                                 width: 230)
+            }
+            .allowsHitTesting(false)
         }
     }
 
@@ -1807,7 +1866,9 @@ struct ImageCanvas: View {
                                   title: String, width: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                ProgressView().controlSize(.small)
+                Image(systemName: "sparkles")
+                    .font(.caption)
+                    .foregroundStyle(Color.appAccent)
                 Text(title)
                     .font(.caption.weight(.semibold))
                     .lineLimit(1)
@@ -1818,9 +1879,7 @@ struct ImageCanvas: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            ProgressView(value: generator.progress)
-                .progressViewStyle(.linear)
-                .tint(.appAccent)
+            ImageGenerationProgressBar(progress: generator.progress)
             HStack(spacing: 6) {
                 Text(label).lineLimit(1)
                 Spacer(minLength: 8)
@@ -1965,14 +2024,15 @@ struct ImageCanvas: View {
 
     // MARK: single instance
 
-    @ViewBuilder private func singleCanvas(_ cfg: ImageInstanceConfig) -> some View {
-        let gen = pool.generator(for: cfg.id)
-        if let img = gen.resultImage, !gen.isBusy {
-            resultCanvas(img, gen: gen, format: cfg.formatValue)
-        } else if gen.isBusy {
-            progressCanvas(gen)
-        } else {
-            idleCanvas(gen)
+    private func singleCanvas(_ cfg: ImageInstanceConfig) -> some View {
+        ObservedImageGenerator(generator: pool.generator(for: cfg.id)) { gen in
+            if let img = gen.resultImage, !gen.isBusy {
+                resultCanvas(img, gen: gen, format: cfg.formatValue)
+            } else if gen.isBusy {
+                progressCanvas(gen)
+            } else {
+                idleCanvas(gen)
+            }
         }
     }
 
@@ -2002,31 +2062,33 @@ struct ImageCanvas: View {
 
     private func progressCanvas(_ gen: ImageGenerator) -> some View {
         ZStack {
-            if let preview = gen.previewImage {
-                Image(nsImage: preview)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .padding(12)
-                    .transition(.opacity)
-            } else {
-                VStack(spacing: 12) {
-                    Image(systemName: "photo.badge.clock")
-                        .font(.system(size: 42, weight: .light))
-                        .foregroundStyle(.tertiary)
-                    Text(loc.t("Preparando el lienzo…", "Preparing the canvas…"))
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+            Color.clear
+                .overlay {
+                    if let preview = gen.previewImage {
+                        Image(nsImage: preview)
+                            .resizable()
+                            .scaledToFit()
+                            .padding(12)
+                    } else {
+                        VStack(spacing: 12) {
+                            Image(systemName: "photo.badge.clock")
+                                .font(.system(size: 42, weight: .light))
+                                .foregroundStyle(.tertiary)
+                            Text(loc.t("Preparando el lienzo…", "Preparing the canvas…"))
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
-            }
+                .clipped()
 
             generationStatus(gen,
                              label: progressDetail(gen),
                              title: stageLabel(gen),
                              width: 260)
-                .frame(maxWidth: .infinity, maxHeight: .infinity,
-                       alignment: gen.previewImage == nil ? .center : .topLeading)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .padding(16)
+                .allowsHitTesting(false)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(.black.opacity(0.18), in: RoundedRectangle(cornerRadius: 16))
@@ -2131,8 +2193,8 @@ struct ImageCanvas: View {
     private func tileTitle(_ cfg: ImageInstanceConfig) -> String {
         let n = (pool.configs.firstIndex { $0.id == cfg.id } ?? 0) + 1
         var parts = ["\(n) · \(cfg.resolvedModel(for: hardware).name)"]
-        if hardware.gpus.count > 1, cfg.gpuIndex < hardware.gpus.count {
-            parts.append(hardware.gpus[cfg.gpuIndex].name)
+        if let device = ServerController.availableGPUs().first(where: { $0.index == cfg.gpuIndex }) {
+            parts.append(device.pickerName)
         }
         return parts.joined(separator: " · ")
     }
@@ -2302,8 +2364,8 @@ struct ImageInstanceRow: View {
                     .clipShape(RoundedRectangle(cornerRadius: 10))
             } else if gen.isBusy {
                 VStack(spacing: 10) {
-                    ProgressView(value: gen.progress > 0 ? gen.progress : nil)
-                        .progressViewStyle(.linear).frame(width: 180)
+                    ImageGenerationProgressBar(progress: gen.progress)
+                        .frame(width: 180)
                     Text(gen.stepText.isEmpty ? "…" : gen.stepText)
                         .font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
                 }
