@@ -20,8 +20,10 @@ if /usr/libexec/PlistBuddy -c "Print :TOSHNoAVX2" "$APP/Contents/Info.plist" 2>/
     SUFFIX="-noavx2"
 fi
 DMG="dist/ToshLLM-$VERSION$SUFFIX.dmg"
-VOLNAME="ToshLLM"
-TEMPLATE="Assets/dmg/DS_Store"
+# another product's DMG: its volume name, and a layout template made for that name (the template's background
+# picture is an alias into /Volumes/<name>), e.g. TOSH_DMG_VOLNAME="ToshLLM MC" TOSH_DMG_TEMPLATE=Assets/dmg/DS_Store-MC
+VOLNAME="${TOSH_DMG_VOLNAME:-ToshLLM}"
+TEMPLATE="${TOSH_DMG_TEMPLATE:-Assets/dmg/DS_Store}"
 ARTWORK="Assets/dmg/obsidian-hardware.png"
 
 STAGE=$(mktemp -d)
