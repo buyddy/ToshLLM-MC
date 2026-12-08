@@ -1998,6 +1998,9 @@ final class ServerController: ObservableObject {
     @Published var requestCount = 0
     /// The running engine's /props `build_info` ("QEngine 1.7.4 (QEmac 0.1.1)", "PolyStrata 0.2.0"; llama-server: "b1234-abc").
     @Published private(set) var engineBuild: String?
+    /// The context the running engine loaded (/props default_generation_settings.n_ctx): Extra arguments' -c, or an
+    /// engine profile (PolyStrata-mc, QEmac), can differ from the context setting.
+    @Published private(set) var engineContext: Int?
     @Published private(set) var startedAt: Date?
     @Published var dflashWarning: DflashRuntimeWarning?
     /// Model whose running engine actually has DFlash engaged, nil otherwise.
@@ -2179,6 +2182,7 @@ final class ServerController: ObservableObject {
         genHistory = []
         requestCount = 0
         engineBuild = nil
+        engineContext = nil
         currentPort = settings.port
         discoveryEnabled = settings.effectiveLocalNetworkDiscovery
         stopDiscovery()
@@ -2677,24 +2681,30 @@ final class ServerController: ObservableObject {
 
     private var isFailed: Bool { if case .failed = state { return true }; return false }
 
-    /// Reads `build_info` from /props: the engine the launcher actually started (the bundled llama-server may hand the
-    /// model to another engine).
-    private func fetchEngineBuild(port: Int) async {
+    /// Reads `build_info` and the loaded context from /props: the engine the launcher actually started (the bundled
+    /// llama-server may hand the model to another engine) and the context it really uses.
+    private func fetchEngineProps(port: Int) async {
         var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/props")!, timeoutInterval: 10)
         if let key = ServerSettings.activeAPIKey() { request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization") }
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
-              let props = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let build = props["build_info"] as? String else { return }
-        await MainActor.run { self.engineBuild = build }
+              let props = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+        let build = props["build_info"] as? String
+        let ctx = ((props["default_generation_settings"] as? [String: Any])?["n_ctx"] as? NSNumber)?.intValue
+        await MainActor.run {
+            self.engineBuild = build
+            self.engineContext = (ctx ?? 0) > 0 ? ctx : nil
+        }
     }
 
-    /// The engine's own name and version for the overview ("QEngine 1.7.4"), nil for llama-server (its build_info is a
-    /// build number) or when the engine reports none.
+    /// The engine's own name for the overview, without its version ("QEngine 1.7.4 (QEmac 0.1.2)" -> "QEngine"), nil for
+    /// llama-server (its build_info is a build number) or when the engine reports none.
     var engineLabel: String? {
         guard state == .running, let b = engineBuild?.trimmingCharacters(in: .whitespaces), !b.isEmpty,
               b.range(of: #"^b[0-9]+"#, options: .regularExpression) == nil else { return nil }
-        return b.components(separatedBy: " (").first
+        let words = (b.components(separatedBy: " (").first ?? b).split(separator: " ")
+            .prefix { $0.range(of: #"^v?[0-9]"#, options: .regularExpression) == nil }
+        return words.isEmpty ? nil : words.joined(separator: " ")
     }
 
     private func watchHealth(port: Int) {
@@ -2712,7 +2722,7 @@ final class ServerController: ObservableObject {
                         self?.startDiscoveryIfNeeded(port: port)
                         self?.startDflashMemoryCheck()
                     }
-                    await self?.fetchEngineBuild(port: port)
+                    await self?.fetchEngineProps(port: port)
                     // Pre-warm slot 0 with the last session's prefix so an external
                     // client's first request skips the multi-minute cold prefill.
                     await self?.restoreExternalSlot(port: port)

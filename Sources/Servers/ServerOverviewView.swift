@@ -139,7 +139,9 @@ struct ServerOverviewView: View {
         HStack(spacing: 18) {
             Label(String(server.profile == nil ? port : settings.port), systemImage: "network")
             Divider().frame(height: 24)
-            Text("\((server.profile == nil ? context : settings.ctx) / 1024)k " + loc.t("contexto", "context"))
+            // the engine's loaded context while it runs (-c in Extra arguments or an engine profile can override the setting)
+            Text("\((server.state == .running ? server.engineContext : nil) ?? (server.profile == nil ? context : settings.ctx)) / 1024)k "
+                 + loc.t("contexto", "context"))
             Divider().frame(height: 24)
             Label((server.profile == nil ? discovery : settings.localNetworkDiscovery) ? loc.t("Red local", "Local network") : loc.t("Solo este Mac", "This Mac only"), systemImage: "wifi")
         }
