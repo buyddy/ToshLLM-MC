@@ -1,8 +1,10 @@
-# ToshLLM MC 0.88.3
+# ToshLLM MC 0.88.8
 
 ToshLLM MC adds NVIDIA CUDA device discovery and engine selection to ToshLLM on Intel Macs. Use a supported NVIDIA GPU for local LLM inference, image and video generation, or Whisper audio processing. AMD Metal remains available on compatible hardware.
 
-**Download `ToshLLM-MC-0.88.3-x86_64.dmg` from this release.** This build targets Intel (`x86_64`) Macs running macOS 14 or later.
+**Download `ToshLLM-MC-0.88.8-x86_64.dmg` from this release.** This build targets Intel (`x86_64`) Macs running macOS 14 or later.
+
+New in 0.88.8: a [dynamic engine loader](#dynamic-engine-loader) is the bundled engine. It starts llama.cpp, PolyStrata-mc or QEmac for each model, and QEngine models appear in the library through a [pointer GGUF](#run-qengine-models-create-a-pointer-gguf). In-app updates are off, because upstream ToshLLM releases don't include these changes.
 
 ![ToshLLM MC dashboard showing an AMD Radeon RX Vega 64 on Metal and an NVIDIA GeForce RTX 3090 on CUDA](Assets/toshllm-mc-dashboard.png)
 
@@ -10,7 +12,7 @@ ToshLLM MC adds NVIDIA CUDA device discovery and engine selection to ToshLLM on 
 
 | Workload | Engine | Availability |
 | --- | --- | --- |
-| Local LLM inference | llama-mc, the CUDA and Metal build of llama.cpp | Install separately. **The DMG does not include the llama.cpp package.** |
+| Local LLM inference | The dynamic engine loader, which starts llama-mc (the CUDA and Metal build of llama.cpp), PolyStrata-mc or QEmac | The loader is included. **Install the engines separately**; llama-mc is the one every setup needs. |
 | Image and video generation | stable-diffusion.cpp (`sd-cli`) with CUDA and Metal support | Included in the app |
 | Audio transcription and dictation | Whisper.cpp (`whisper-cli` and `whisper-server`) with CUDA and Metal support | Included in the app |
 
@@ -18,11 +20,11 @@ Get the LLM engine from the [llama-mc v1.1.1 release](https://github.com/buyddy/
 
 ## Install ToshLLM MC
 
-1. Open the DMG and drag **ToshLLM.app** to **Applications**.
+1. Open the DMG and drag **ToshLLM.app** to **Applications**. It shows as **ToshLLM MC**, and keeps the settings and model library of an earlier ToshLLM install.
 2. Open ToshLLM MC. The app is ad hoc signed and unnotarized. If macOS blocks it and you trust the download, follow [Apple’s instructions for opening an app from an unidentified developer](https://support.apple.com/en-us/102445).
 3. With the firmware service running, check the dashboard for your NVIDIA GPU. Use the GPU rescan button if you started the service after opening ToshLLM.
 
-## Set up the external LLM engine
+## Set up the LLM engines
 
 1. Download the Intel macOS ZIP from the [llama-mc v1.1.1 release](https://github.com/buyddy/llama-mc/releases/tag/llama-mc-v1.1.1) and extract it.
 2. In Terminal, change to the extracted directory and run the system-wide installer.
@@ -33,31 +35,56 @@ Get the LLM engine from the [llama-mc v1.1.1 release](https://github.com/buyddy/
 
    The installer places the engine and its libraries in `/usr/local/llama-mc` and creates the launcher link `/usr/local/bin/llama-server-mc`. For a per-user install, run `sh install.sh` and use the link at `$HOME/.local/bin/llama-server-mc`. [llama-mc installation guide](https://github.com/buyddy/llama-mc/blob/llama-mc-v1.1.1/docs/llama-mc-release.md)
 
-3. In ToshLLM **Settings**, change **Engine** to **External…**. Enter `/usr/local/bin/llama-server-mc` in **External llama-server path**. For a per-user installation, enter the full path, such as `/Users/alex/.local/bin/llama-server-mc`.
-4. In your server configuration, select a model and the NVIDIA CUDA device, then start the server. Restart any running server to apply an engine change.
+3. Optional: install PolyStrata-mc and QEmac from their release ZIPs with `sh install.sh`. Each installs a ToshLLM-compatible launcher in `$HOME/.local/bin`: `strata-llama-server-mc` and `qemac-llama-server-mc`.
+4. In ToshLLM **Settings**, set **Engine** to **Bundled (official)**. This is the dynamic engine loader.
+5. In your server configuration, select a model and start the server. Restart any running server to apply an engine change.
 
-### Use the Bundled Engine setting with a symlink
+## Dynamic engine loader
 
-After installing llama-mc, you can link its launcher into the app as `llama-server`. For a system-wide llama-mc installation and ToshLLM in **Applications**, run:
+The bundled engine, `ToshLLM.app/Contents/Resources/bin/llama-server`, is a loader rather than llama.cpp itself. Each time the server starts, it checks the model and starts an installed engine to run it:
+
+| Model | Engine | Launcher it starts |
+| --- | --- | --- |
+| A QEngine model: a [pointer GGUF](#run-qengine-models-create-a-pointer-gguf) or the QEngine folder | QEmac | `qemac-llama-server-mc` |
+| A GGUF whose architecture has a PolyStrata-mc profile, such as Qwen4-35B-A3B (`qwen4exp`) | PolyStrata-mc | `strata-llama-server-mc` |
+| Every other model | llama.cpp | `llama-server-mc` |
+
+- **Finding engines:** it looks in `$HOME/.local/bin`, `/usr/local/bin` and each engine's install folder. Without PolyStrata-mc, its models go to llama.cpp. Without QEmac, a QEngine model fails to start, and the log says QEmac is missing.
+- **Settings:** it passes ToshLLM's command line to the engine unchanged, including your **Extra arguments**. For QEmac it swaps a pointer for the folder it names, adds the pointer's vision projector, and lowers a context above QEmac's limit for the model; the log says when it does.
+- **Engine name:** the server card's **Configured engine** shows the engine that is running: **QEngine** (QEmac 0.1.2 or later), **PolyStrata** or **llama.cpp**. The context shown is the one the engine loaded, which can differ from the context setting when **Extra arguments** or an engine's own profile sets it.
+- **Logs:** its messages appear in the server log in llama.cpp's format, so ToshLLM's diagnosis reads them. A copy goes to `~/Library/Logs/ToshLLM-mc/engine-launcher.log`.
+- **Fallback:** if PolyStrata-mc or QEmac can't run a model, the log says why. Models that llama.cpp can also load are handed to it; QEngine models aren't, because llama.cpp can't load them.
+
+To see the choice without starting anything:
 
 ~~~sh
-app_bin="/Applications/ToshLLM.app/Contents/Resources/bin"
-launcher="/usr/local/bin/llama-server-mc"
-
-test -d "$app_bin" &&
-  test -x "$launcher" &&
-  ln -s "$launcher" "$app_bin/llama-server"
+TOSH_ENGINE_DRY_RUN=1 /Applications/ToshLLM.app/Contents/Resources/bin/llama-server -m /path/to/model.gguf
 ~~~
 
-For a per-user installation, set `launcher="$HOME/.local/bin/llama-server-mc"` before running the command. For a custom installation, use the full path to its `llama-server-mc`. If `llama-server` already exists in the app, inspect it before creating the link. The command leaves an existing file in place.
+To use one engine for every model, set **Engine** to **External…** and enter its launcher's full path, such as `/usr/local/bin/llama-server-mc`.
 
-In ToshLLM **Settings**, choose **Bundled (official)** and restart your server. The bundled engine path now resolves to your installed launcher.
+The loader is a script in the app bundle; [helpers/engine-launcher/package.sh](helpers/engine-launcher/package.sh) installs it into a built app.
 
-Adding an external symlink inside the app changes its signed contents and can fail strict macOS signature verification. Use the **External…** setup above if you want to preserve the downloaded app’s signature.
+## Run QEngine models: create a pointer GGUF
+
+ToshLLM's library lists `.gguf` files, and a QEngine model is a folder of safetensors files. A pointer is a small GGUF header, under 1 KB with no weights, that stands for the folder. With one in place, the library offers the model under the folder's name with **QEngine** as its maker, and the dynamic engine loader runs the folder in QEmac.
+
+QEmac installs the tool as `qemac-make-pointer`. Give it the model folder:
+
+~~~sh
+qemac-make-pointer /path/to/Qwen4-35B-A3B-INT4-DenseINT8-QEngine
+~~~
+
+It writes `Qwen4-35B-A3B-INT4-DenseINT8-QEngine.gguf` inside the folder, so the pointer moves with the folder.
+
+- **Vision:** a `*mmproj*.gguf` in the folder is used automatically. For a projector stored elsewhere, add `--mmproj /path/to/model.mmproj.gguf`. The tool links it beside the pointer as `<pointer name>.mmproj.gguf`, which gives the model the **Vision** badge and its settings button in the library.
+- **Other options:** `--out FILE` writes the pointer somewhere else (one folder only); several folders can be given at once; `--force` replaces an existing pointer. A file that isn't a pointer is never overwritten.
+
+Then pick the pointer in the library and start the server with **Engine** set to **Bundled (official)**. ToshLLM's thinking and vision controls work as usual. Settings that only apply to llama.cpp, such as the KV cache type, are ignored: QEmac takes its settings from its own profile.
 
 ## Mix NVIDIA CUDA and AMD Metal for LLM inference
 
-Use the installed `llama-server-mc` launcher through **External…** or the bundled symlink described above. In the server configuration:
+Mixed cards are a llama.cpp feature. Use the dynamic engine loader with a model that runs on llama.cpp, or set **External…** to `llama-server-mc`. In the server configuration:
 
 1. Under **Engine and hardware**, set **GPU** to **Default**. The picker will display **Default GPU**.
 2. Under **Services and advanced options**, put your device list in **Extra arguments**. For one NVIDIA card and one AMD card, enter:
