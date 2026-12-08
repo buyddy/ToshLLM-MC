@@ -1,12 +1,19 @@
-# ToshLLM MC 0.88.8
+# ToshLLM MC
 
-ToshLLM MC adds NVIDIA CUDA device discovery and engine selection to ToshLLM on Intel Macs. Use a supported NVIDIA GPU for local LLM inference, image and video generation, or Whisper audio processing. AMD Metal remains available on compatible hardware.
+ToshLLM MC is supporting CUDA and multiple engines for running local AI on Intel Macs now!
 
-**Download `ToshLLM-MC-0.88.8-x86_64.dmg` from this release.** This build targets Intel (`x86_64`) Macs running macOS 14 or later.
+- **NVIDIA CUDA on Intel Macs.** Detect and use supported NVIDIA GPUs through the intel-mac-cuda driver and firmware service. AMD Metal is also available on compatible hardware.
+- **Automatic LLM engine selection.** The app chooses among installed [QEmac](https://github.com/buyddy/QEmac), [PolyStrata-mc](https://github.com/buyddy/PolyStrata-mc), and [llama-mc](https://github.com/buyddy/llama-mc) (llama.cpp) based on the model. QEngine models use [QEmac](https://github.com/buyddy/QEmac), and compatible GGUF models can fall back to [llama-mc](https://github.com/buyddy/llama-mc) when [PolyStrata-mc](https://github.com/buyddy/PolyStrata-mc) is unavailable.
+- **CUDA for image, video, and audio.** Generate images and video with stable-diffusion.cpp, and use Whisper for transcription and dictation on a supported NVIDIA GPU.
 
-New in 0.88.8: a [dynamic engine loader](#dynamic-engine-loader) is the bundled engine. It starts llama.cpp, PolyStrata-mc or QEmac for each model, and QEngine models appear in the library through a [pointer GGUF](#run-qengine-models-create-a-pointer-gguf). In-app updates are off, because upstream ToshLLM releases don't include these changes.
+**Download the Intel (`x86_64`) DMG.** This build requires macOS 14 or later.
 
-![ToshLLM MC dashboard showing an AMD Radeon RX Vega 64 on Metal and an NVIDIA GeForce RTX 3090 on CUDA](Assets/toshllm-mc-dashboard.png)
+### Fastest run shown
+
+[QEngine](https://github.com/buyddy/QEmac) reached **444.6 tok/s** at **215K context**. ToshLLM reported **24.9 GB of 32 GB total VRAM** in use.
+
+![ToshLLM MC dashboard showing QEngine generating at 444.6 tokens per second at 215K context](Assets/toshllm-mc-qwen4-qengine-444-6-toks.png)
+
 
 ## What’s included
 
@@ -16,7 +23,13 @@ New in 0.88.8: a [dynamic engine loader](#dynamic-engine-loader) is the bundled 
 | Image and video generation | stable-diffusion.cpp (`sd-cli`) with CUDA and Metal support | Included in the app |
 | Audio transcription and dictation | Whisper.cpp (`whisper-cli` and `whisper-server`) with CUDA and Metal support | Included in the app |
 
-Get the LLM engine from the [llama-mc v1.1.1 release](https://github.com/buyddy/llama-mc/releases/tag/llama-mc-v1.1.1). For CUDA on any of the three engines, install the NVIDIA driver and start its firmware service using the [intel-mac-cuda installation guide](https://github.com/buyddy/intel-mac-cuda).
+### Download the LLM engines
+
+- **[llama-mc](https://github.com/buyddy/llama-mc)** is required for every setup.
+- **[PolyStrata-mc](https://github.com/buyddy/PolyStrata-mc)** is optional for supported GGUF models.
+- **[QEmac](https://github.com/buyddy/QEmac)** is required for QEngine models.
+
+Download the Intel Mac ZIP from each project's **Releases** section. Extract it and run `sh install.sh` from the extracted folder. For CUDA, install the NVIDIA driver and start its firmware service. [intel-mac-cuda installation guide](https://github.com/buyddy/intel-mac-cuda)
 
 ## Install ToshLLM MC
 
@@ -24,22 +37,25 @@ Get the LLM engine from the [llama-mc v1.1.1 release](https://github.com/buyddy/
 2. Open ToshLLM MC. The app is ad hoc signed and unnotarized. If macOS blocks it and you trust the download, follow [Apple’s instructions for opening an app from an unidentified developer](https://support.apple.com/en-us/102445).
 3. With the firmware service running, check the dashboard for your NVIDIA GPU. Use the GPU rescan button if you started the service after opening ToshLLM.
 
+In-app updates are off. Get updates from this project's releases.
+
 ## Dynamic engine loader
 
-The bundled engine, `ToshLLM.app/Contents/Resources/bin/llama-server`, is a loader rather than llama.cpp itself. Each time the server starts, it checks the model and starts an installed engine to run it:
+The bundled loader at `ToshLLM.app/Contents/Resources/bin/llama-server` checks the model and the installed engines every time the server starts.
 
 | Model | Engine | Launcher it starts |
 | --- | --- | --- |
-| A QEngine model: a [pointer GGUF](#run-qengine-models-create-a-pointer-gguf) or the QEngine folder | QEmac | `qemac-llama-server-mc` |
-| A GGUF whose architecture has a PolyStrata-mc profile, such as Qwen4-35B-A3B (`qwen4exp`) | PolyStrata-mc | `strata-llama-server-mc` |
-| Every other model | llama.cpp | `llama-server-mc` |
+| A QEngine model: a [pointer GGUF](#run-qengine-models-create-a-pointer-gguf) or the QEngine folder | [QEmac](https://github.com/buyddy/QEmac) | `qemac-llama-server-mc` |
+| A GGUF with a matching [PolyStrata-mc](https://github.com/buyddy/PolyStrata-mc) profile, such as Qwen4-35B-A3B (`qwen4exp`), when [PolyStrata-mc](https://github.com/buyddy/PolyStrata-mc) is installed | [PolyStrata-mc](https://github.com/buyddy/PolyStrata-mc) | `strata-llama-server-mc` |
+| Other supported GGUF models | [llama.cpp (llama-mc)](https://github.com/buyddy/llama-mc) | `llama-server-mc` |
 
-To use it, keep **Engine** in ToshLLM **Settings** on **Bundled (official)**, and install the engines you want with each one's `install.sh`. llama-mc, from its [v1.1.1 release](https://github.com/buyddy/llama-mc/releases/tag/llama-mc-v1.1.1), is needed for every setup; PolyStrata-mc and QEmac are optional.
+To use the loader, keep **Engine** in ToshLLM **Settings** on **Bundled (official)**. [Download the LLM engines](#download-the-llm-engines)
 
-- **Finding engines:** it looks in `$HOME/.local/bin`, `/usr/local/bin` and each engine's install folder. Without PolyStrata-mc, its models go to llama.cpp. Without QEmac, a QEngine model fails to start, and the log says QEmac is missing.
-- **Settings:** it passes ToshLLM's command line to the engine unchanged, including your **Extra arguments**. For QEmac it swaps a pointer for the folder it names and adds the pointer's vision projector; the context (`-c`) goes through as you set it.
-- **Engine name:** the server card's **Configured engine** shows the engine that is running: **QEngine** (QEmac 0.1.2 or later), **PolyStrata** or **llama.cpp**. This also works with **External…**.
-- **Context window:** the server card shows the context window the engine actually loaded, not just the context setting. The setting offers 128K, 256K and 512K; if **Extra arguments** overrides it (for example `-c 220160`), or an engine's profile sets its own limit, the card shows that real size, such as **215K context**. This also works with **External…**. While the server is starting or stopped, it shows the setting.
+- **Finding engines:** it looks in `$HOME/.local/bin`, `/usr/local/bin` and each engine's install folder. Without [PolyStrata-mc](https://github.com/buyddy/PolyStrata-mc), its models go to llama.cpp. Without [QEmac](https://github.com/buyddy/QEmac), a QEngine model fails to start, and the log says [QEmac](https://github.com/buyddy/QEmac) is missing.
+- **Settings:** it passes ToshLLM's command line to the engine unchanged, including your **Extra arguments**. For [QEmac](https://github.com/buyddy/QEmac) it swaps a pointer for the folder it names and adds the pointer's vision projector; the context (`-c`) goes through as you set it.
+- **Running engine:** The server card's **Configured engine** shows the engine reported by the running server. This works with bundled and external engines.
+- **Loaded context:** The server card shows the context length the engine loaded. For example, when an engine loads the override `-c 220160` from **Extra arguments**, the card shows **215K context**.
+- **Automatic context:** Choose **Automatic** to let the engine pick the context length. ToshLLM MC omits its generated `-c` argument and the router preset's `ctx-size`. An explicit override in **Extra arguments** still applies. The card shows **Auto context** until the engine reports a loaded length.
 - **Logs:** its messages appear in the server log in llama.cpp's format, so ToshLLM's diagnosis reads them. A copy goes to `~/Library/Logs/ToshLLM-mc/engine-launcher.log`.
 - **Fallback:** if PolyStrata-mc or QEmac can't run a model, the log says why. Models that llama.cpp can also load are handed to it; QEngine models aren't, because llama.cpp can't load them.
 
@@ -59,37 +75,32 @@ These ToshLLM MC runs used **Qwen4-35B-A3B** and the same prompt, “write me a 
 
 | Engine | Largest tested context with all routed experts in VRAM | Generation at that context | Generation at 256K |
 | --- | ---: | ---: | ---: |
-| QEngine (QEmac) | **215K** | **444.6 tok/s** | **439.4 tok/s** |
-| PolyStrata-mc | **170K** | **215.7 tok/s** | **168.3 tok/s** |
-| llama.cpp (llama-mc) | **171K** | **94.8 tok/s** | **76.6 tok/s** |
+| [QEngine (QEmac)](https://github.com/buyddy/QEmac) | **215K** | **444.6 tok/s** | **439.4 tok/s** |
+| [PolyStrata (PolyStrata-mc)](https://github.com/buyddy/PolyStrata-mc) | **170K** | **215.7 tok/s** | **168.3 tok/s** |
+| [llama.cpp (llama-mc)](https://github.com/buyddy/llama-mc) | **171K** | **94.8 tok/s** | **76.6 tok/s** |
 
 Generation speed is the dashboard’s **Last generation** reading for that request. Context sizes are as displayed by ToshLLM. These results describe the model build and engine settings used for each run. Keeping all routed expert weights in VRAM still leaves system RAM in use for other parts of inference.
 
-### Fastest run shown
-
-QEngine reached **444.6 tok/s** at **215K context**. ToshLLM reported **24.9 GB of 32 GB total VRAM** in use.
-
-![ToshLLM MC dashboard showing QEngine generating at 444.6 tokens per second at 215K context](Assets/toshllm-mc-qwen4-qengine-444-6-toks.png)
 
 ### Generation at 256K context
 
-**QEngine (QEmac) · 439.4 tok/s**
+**QEngine  · 439.4 tok/s**
 
 ![ToshLLM MC server card showing QEngine generating at 439.4 tokens per second with a 256K context](Assets/toshllm-mc-qwen4-qengine-256k.png)
 
-**PolyStrata-mc · 168.3 tok/s**
+**PolyStrata · 168.3 tok/s**
 
 ![ToshLLM MC server card showing PolyStrata generating at 168.3 tokens per second with a 256K context](Assets/toshllm-mc-qwen4-polystrata-256k.png)
 
-**llama.cpp (llama-mc) · 76.6 tok/s**
+**llama.cpp · 76.6 tok/s**
 
 ![ToshLLM MC server card showing llama.cpp generating at 76.6 tokens per second with a 256K context](Assets/toshllm-mc-qwen4-llama-cpp-256k.png)
 
 ## Run QEngine models: create a pointer GGUF
 
-ToshLLM's library lists `.gguf` files, and a QEngine model is a folder of safetensors files. A pointer is a small GGUF header, under 1 KB with no weights, that stands for the folder. With one in place, the library offers the model under the folder's name with **QEngine** as its maker, and the dynamic engine loader runs the folder in QEmac.
+ToshLLM's library lists `.gguf` files, and a QEngine model is a folder of safetensors files. A pointer is a small GGUF header, under 1 KB with no weights, that stands for the folder. With one in place, the library offers the model under the folder's name with **QEngine** as its maker, and the dynamic engine loader runs the folder in [QEmac](https://github.com/buyddy/QEmac).
 
-QEmac installs the tool as `qemac-make-pointer`. Give it the model folder:
+[QEmac](https://github.com/buyddy/QEmac) installs the tool as `qemac-make-pointer`. Give it the model folder:
 
 ~~~sh
 qemac-make-pointer /path/to/Qwen4-35B-A3B-INT4-DenseINT8-QEngine
@@ -100,7 +111,7 @@ It writes `Qwen4-35B-A3B-INT4-DenseINT8-QEngine.gguf` inside the folder, so the 
 - **Vision:** a `*mmproj*.gguf` in the folder is used automatically. For a projector stored elsewhere, add `--mmproj /path/to/model.mmproj.gguf`. The tool links it beside the pointer as `<pointer name>.mmproj.gguf`, which gives the model the **Vision** badge and its settings button in the library.
 - **Other options:** `--out FILE` writes the pointer somewhere else (one folder only); several folders can be given at once; `--force` replaces an existing pointer. A file that isn't a pointer is never overwritten.
 
-Then pick the pointer in the library and start the server with **Engine** set to **Bundled (official)**. ToshLLM's thinking and vision controls work as usual. Settings that only apply to llama.cpp, such as the KV cache type, are ignored: QEmac takes its settings from its own profile.
+Then pick the pointer in the library and start the server with **Engine** set to **Bundled (official)**. ToshLLM's thinking and vision controls work as usual. Settings that only apply to llama.cpp, such as the KV cache type, are ignored: [QEmac](https://github.com/buyddy/QEmac) takes its settings from its own profile.
 
 ## Mix NVIDIA CUDA and AMD Metal in llama.cpp
 
@@ -130,6 +141,12 @@ Mixed cards are a llama.cpp feature. Use the dynamic engine loader with a model 
 In this run, the bundled stable-diffusion.cpp engine (`sd-cli`) used an NVIDIA GeForce RTX 3090 to generate a 1,024 × 1,024 image with Z-Image Turbo in 16 seconds at eight steps.
 
 ![ToshLLM MC Image Studio showing a generated arctic fox, the GeForce RTX GPU selection, and the 16-second generation time](Assets/toshllm-mc-sd-cuda.png)
+
+### Whisper transcription on CUDA
+
+Audio Studio shows the transcript of a 58-second clip using Whisper Large v3 Turbo on an NVIDIA GeForce RTX 3090.
+
+![ToshLLM MC Audio Studio showing a Whisper transcript with GeForce RTX 3090 (CUDA) selected](Assets/toshllm-mc-whisper-cuda.png)
 
 ## Credits and license
 
