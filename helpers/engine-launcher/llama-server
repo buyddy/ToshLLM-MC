@@ -5,10 +5,9 @@
 #   2. a GGUF whose general.architecture has a PolyStrata-mc profile          -> PolyStrata-mc (strata-llama-server-mc)
 #   3. everything else, and llama-server tool calls (--version, --list-devices) -> llama.cpp  (llama-server-mc, llama-mc)
 #
-# Each engine's wrapper already takes ToshLLM's llama-server command line; this passes it on unchanged, with three
-# exceptions for QEmac: a QEngine pointer's -m becomes the folder it points to; the pointer's vision projector is added
-# when ToshLLM could pair none beside the pointer; and a context (-c) above the QEmac profile's max_ctx (the most that
-# keeps every expert on the card with drafting) is lowered to it, since QEmac would fail to load there. The chosen
+# Each engine's wrapper already takes ToshLLM's llama-server command line; this passes it on unchanged (the context,
+# -c, included), with two exceptions for QEmac: a QEngine pointer's -m becomes the folder it points to, and the
+# pointer's vision projector is added when ToshLLM could pair none beside the pointer. The chosen
 # wrapper replaces this process (exec), so ToshLLM's stop signals and PID bookkeeping reach the engine as before.
 #
 # A QEngine pointer is a GGUF with no tensors whose general.architecture is "qengine" and whose qengine.model_dir names
@@ -191,55 +190,6 @@ def pointer_target(pointer, kv):
     return pointer_path(pointer, kv, "qengine.model_dir")
 
 
-def qemac_max_ctx(wrapper, folder):
-    """max_ctx of the QEmac profile for the folder's model_type (the settings qemac-llama-server-mc itself reads: the
-    user's profiles.json, else the release's default), or None."""
-    try:
-        with open(os.path.join(folder, "config.json"), encoding="utf-8") as f:
-            mtype = json.load(f).get("model_type")
-    except (OSError, ValueError):
-        return None
-    here = os.path.dirname(os.path.realpath(wrapper))
-    data = os.path.expanduser(os.environ.get("QEMAC_DATA", "~/Library/Application Support/QEmac"))
-    cands = [os.environ["QEMAC_CONFIG"]] if os.environ.get("QEMAC_CONFIG") else []
-    cands += [os.path.join(data, "profiles.json"), os.path.join(here, "..", "profiles.json"),
-              os.path.join(here, "qemac-profiles.json")]
-    for p in cands:
-        p = os.path.expanduser(p)
-        if os.path.isfile(p) and os.path.getsize(p) > 0:
-            try:
-                with open(p, encoding="utf-8") as f:
-                    v = ((json.load(f).get("profiles") or {}).get(mtype or "") or {}).get("max_ctx")
-                return int(v) if v else None
-            except (OSError, ValueError, AttributeError, TypeError):
-                return None
-    return None
-
-
-def capped_ctx(argv, limit):
-    """argv with a -c / --ctx-size above `limit` lowered to it, and the value asked for (None when unchanged)."""
-    out = list(argv)
-    for i, a in enumerate(out):
-        k, eq, v = a.partition("=")
-        if k not in ("-c", "--ctx-size"):
-            continue
-        if eq:
-            j, val = i, v
-        elif i + 1 < len(out):
-            j, val = i + 1, out[i + 1]
-        else:
-            continue
-        try:
-            n = int(val)
-        except ValueError:
-            continue
-        if n > limit:
-            out[j] = f"{k}={limit}" if eq else str(limit)
-            return out, n
-    return out, None
-
-
-# ----------------------------------------------------------------------------------------------------------- engines
 def find(key):
     """The first installed wrapper of an engine (its environment override first), or None."""
     _, env, paths = ENGINES[key]
@@ -391,12 +341,6 @@ def main():
         emit("I", f"QEmac {version(wrapper)} ({wrapper}): QEngine folder {folder}" +
              (f" (pointer {os.path.basename(model)})" if pointer else ""))
         args = with_model(argv, folder)
-        limit = qemac_max_ctx(wrapper, folder)
-        if limit:
-            args, asked = capped_ctx(args, limit)
-            if asked:
-                emit("W", f"context {asked} is above QEmac's limit for this model ({limit}, max_ctx of its profile: "
-                     f"every expert on the card with drafting): using {limit}")
         # a projector beside the pointer is ToshLLM's to pass or not (its vision switch); the pointer's is added only
         # when ToshLLM has none it could pair
         beside = glob.glob(os.path.join(glob.escape(os.path.dirname(os.path.abspath(model))), "*mmproj*.gguf"))

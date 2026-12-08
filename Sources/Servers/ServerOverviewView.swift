@@ -13,6 +13,7 @@ struct ServerOverviewView: View {
     @EnvironmentObject private var vram: VRAMMonitor
     @AppStorage(SettingsKeys.modelPath) private var modelPath = ""
     @AppStorage(SettingsKeys.ctx) private var context = 16384
+    @AppStorage(SettingsKeys.contextAutomatic) private var contextAutomatic = false
     @AppStorage(SettingsKeys.port) private var port = 8080
     @AppStorage(SettingsKeys.localNetworkDiscovery) private var discovery = false
 
@@ -140,9 +141,12 @@ struct ServerOverviewView: View {
             Label(String(server.profile == nil ? port : settings.port), systemImage: "network")
             Divider().frame(height: 24)
             // the engine's loaded context while it runs (-c in Extra arguments or an engine profile can override the setting)
+            // with Automatic (no -c) the engine picks: its loaded context while it runs, else "Auto"
+            let automatic = server.profile == nil ? contextAutomatic : settings.contextAutomatic
             let shownContext = (server.state == .running ? server.engineContext : nil)
-                ?? (server.profile == nil ? context : settings.ctx)
-            Text("\(shownContext / 1024)K " + loc.t("contexto", "context"))
+                ?? (automatic ? nil : (server.profile == nil ? context : settings.ctx))
+            Text(shownContext.map { "\($0 / 1024)K " } ?? "Auto ")
+                + Text(loc.t("contexto", "context"))
             Divider().frame(height: 24)
             Label((server.profile == nil ? discovery : settings.localNetworkDiscovery) ? loc.t("Red local", "Local network") : loc.t("Solo este Mac", "This Mac only"), systemImage: "wifi")
         }

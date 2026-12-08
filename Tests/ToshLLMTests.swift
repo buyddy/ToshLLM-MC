@@ -3128,6 +3128,20 @@ final class RouterModeTests: XCTestCase {
         XCTAssertFalse(s.routerPresetINI(modelPaths: [s.modelPath], ncmoeByPath: [:]).contains("made-up"))
     }
 
+    // Automatic context: no -c (nor ctx-size in the router preset), so the engine picks its own
+    func testAutomaticContextPassesNoContextToTheEngine() {
+        var s = makeSettings(routerMode: false)
+        s.modelPath = "/models/auto-\(UUID().uuidString).gguf"
+        s.ctx = 16384
+        s.contextAutomatic = true
+        XCTAssertFalse(s.arguments.contains("-c"))
+        XCTAssertFalse(s.routerPresetINI(modelPaths: [s.modelPath], ncmoeByPath: [:]).contains("ctx-size"))
+        s.contextAutomatic = false
+        let args = s.arguments
+        XCTAssertEqual(args.firstIndex(of: "-c").map { args[$0 + 1] }, "16384")
+        XCTAssertTrue(s.routerPresetINI(modelPaths: [s.modelPath], ncmoeByPath: [:]).contains("ctx-size = "))
+    }
+
     func testRouterPresetAliasCollisionIsDisambiguated() {
         let ini = makeSettings().routerPresetINI(
             modelPaths: ["/a/model.gguf", "/b/model.gguf"], ncmoeByPath: [:])
