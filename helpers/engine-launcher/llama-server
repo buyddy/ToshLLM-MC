@@ -1,0 +1,427 @@
+#!/bin/sh
+# ToshLLM MC's default engine: a llama-server that picks, per model, the engine installed on this Mac to run it.
+#
+#   1. a QEngine model (a QEngine pointer GGUF, or the QEngine folder itself) -> QEmac        (qemac-llama-server-mc)
+#   2. a GGUF whose general.architecture has a PolyStrata-mc profile          -> PolyStrata-mc (strata-llama-server-mc)
+#   3. everything else, and llama-server tool calls (--version, --list-devices) -> llama.cpp  (llama-server-mc, llama-mc)
+#
+# Each engine's wrapper already takes ToshLLM's llama-server command line; this passes it on unchanged, with three
+# exceptions for QEmac: a QEngine pointer's -m becomes the folder it points to; the pointer's vision projector is added
+# when ToshLLM could pair none beside the pointer; and a context (-c) above the QEmac profile's max_ctx (the most that
+# keeps every expert on the card with drafting) is lowered to it, since QEmac would fail to load there. The chosen
+# wrapper replaces this process (exec), so ToshLLM's stop signals and PID bookkeeping reach the engine as before.
+#
+# A QEngine pointer is a GGUF with no tensors whose general.architecture is "qengine" and whose qengine.model_dir names
+# the checkpoint folder (relative to the pointer, or absolute); qengine.mmproj may name a vision projector the same way.
+# It lets ToshLLM's library, which lists GGUF files, offer a QEngine folder: ToshLLM files it by its name (a "Qwen4-..."
+# pointer gets Qwen's family) and reads thinking and vision from the running server. QEmac makes them:
+#   qemac-make-pointer /path/to/Model-QEngine [--mmproj FILE]
+#
+# Messages go to the engine output ToshLLM keeps, as llama.cpp log lines ("<time> <I|W|E> engine <message>"), so the
+# app's log view files them under the right level; they are also appended to ~/Library/Logs/ToshLLM-mc/engine-launcher.log.
+# Nothing is printed for tool calls, whose output ToshLLM reads.
+#
+# Environment (all optional):
+#   TOSH_QEMAC_SERVER / TOSH_STRATA_SERVER / TOSH_LLAMA_SERVER   a wrapper to use instead of the installed one
+#   TOSH_ENGINE_PYTHON   the Python that runs this file (default: an engine's venv, else python3 of the system)
+#   TOSH_ENGINE_LOG      the launcher's log file
+#   TOSH_ENGINE_DRY_RUN=1  print the choice and the command line, start nothing
+#
+# The file is a shell script and a Python program at once: the shell runs the part up to the line of three quotes and
+# hands the file to Python, which reads that part as a string and skips it.
+"true" r'''\'
+set -u
+self=$0
+while [ -L "$self" ]; do
+    target=$(readlink "$self")
+    case "$target" in /*) self=$target ;; *) self=$(dirname "$self")/$target ;; esac
+done
+for py in "${TOSH_ENGINE_PYTHON:-}" "$HOME/.local/qemac/venv/bin/python" "$HOME/.local/polystrata-mc/venv/bin/python" \
+          /usr/local/bin/python3 /opt/homebrew/bin/python3; do
+    if [ -n "$py" ] && [ -x "$py" ]; then exec "$py" -I "$self" "$@"; fi
+done
+# /usr/bin/python3 is a stub that asks to install the developer tools when they are missing
+if xcode-select -p >/dev/null 2>&1 && [ -x /usr/bin/python3 ]; then exec /usr/bin/python3 -I "$self" "$@"; fi
+# No Python: QEmac and PolyStrata-mc cannot be installed (each runs in its own Python), so this is llama.cpp's job.
+for exe in "${TOSH_LLAMA_SERVER:-}" "$HOME/.local/bin/llama-server-mc" /usr/local/bin/llama-server-mc \
+           "$HOME/.local/llama-mc/llama-server-mc"; do
+    if [ -n "$exe" ] && [ -x "$exe" ]; then exec "$exe" "$@"; fi
+done
+echo "0.00.000.000 E engine no engine to run: no Python for QEmac or PolyStrata-mc, and no llama-server-mc (install llama-mc)" >&2
+exit 1
+'''
+
+import glob
+import json
+import os
+import struct
+import sys
+import time
+
+T0 = time.monotonic()
+SELF = os.path.realpath(sys.argv[0])
+LOG = os.path.expanduser(os.environ.get("TOSH_ENGINE_LOG", "~/Library/Logs/ToshLLM-mc/engine-launcher.log"))
+DRY = os.environ.get("TOSH_ENGINE_DRY_RUN", "") not in ("", "0")
+# Set (to the engine's key) in the environment of the engine this starts. QEmac's and PolyStrata-mc's fallback is this
+# program, so when one does not take the model it comes back here with this set: the launcher then says why (the last
+# line of that engine's launch log) and hands a GGUF to llama.cpp, instead of starting the same engine again.
+GUARD = "TOSH_ENGINE_HANDED_BACK_FROM"
+TOOL_CALLS = {"--version", "--help", "-h", "--usage", "--list-devices", "--list_devices", "--list-cards",
+              "--gpu-status", "--stop-gpu-server"}
+POINTER_ARCH = "qengine"
+
+ENGINES = {
+    "qemac": ("QEmac", "TOSH_QEMAC_SERVER", ["~/.local/bin/qemac-llama-server-mc", "/usr/local/bin/qemac-llama-server-mc",
+                                             "~/.local/qemac/bin/qemac-llama-server-mc"]),
+    "strata": ("PolyStrata-mc", "TOSH_STRATA_SERVER", ["~/.local/bin/strata-llama-server-mc",
+                                                      "/usr/local/bin/strata-llama-server-mc",
+                                                      "~/.local/polystrata-mc/bin/strata-llama-server-mc"]),
+    "llama": ("llama.cpp", "TOSH_LLAMA_SERVER", ["~/.local/bin/llama-server-mc", "/usr/local/bin/llama-server-mc",
+                                                "~/.local/llama-mc/llama-server-mc"]),
+}
+
+
+# ---------------------------------------------------------------------------------------------------------- messages
+def emit(level, msg):
+    """One llama.cpp log line (`<min>.<s>.<ms>.<us> <I|W|E> <source> <message>`), the form ToshLLM's log view parses."""
+    us = int((time.monotonic() - T0) * 1e6)
+    stamp = f"{us // 60000000}.{us // 1000000 % 60:02d}.{us // 1000 % 1000:03d}.{us % 1000:03d}"
+    try:
+        sys.stderr.write(f"{stamp} {level} engine {msg}\n")
+        sys.stderr.flush()
+    except OSError:
+        pass
+    try:
+        os.makedirs(os.path.dirname(LOG), exist_ok=True)
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {level} {msg}\n")
+    except OSError:
+        pass
+
+
+def fail(msg):
+    emit("E", msg)
+    sys.exit(1)
+
+
+# -------------------------------------------------------------------------------------------------------------- GGUF
+_SIZES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+_INTS = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 10: "<Q", 11: "<q"}
+
+
+def gguf_kv(path, prefixes=("general.", "qengine.")):
+    """The string and integer metadata of a GGUF header whose keys start with one of `prefixes`; None if the file is
+    not a GGUF."""
+    out = {}
+    try:
+        with open(path, "rb") as f:
+            if f.read(4) != b"GGUF":
+                return None
+            f.read(4)
+            _, n_kv = struct.unpack("<QQ", f.read(16))
+
+            def string():
+                n, = struct.unpack("<Q", f.read(8))
+                return f.read(n).decode("utf-8", "replace")
+
+            for _ in range(n_kv):
+                k = string()
+                t, = struct.unpack("<I", f.read(4))
+                want = k.startswith(prefixes)
+                if t == 8:
+                    v = string()
+                    if want:
+                        out[k] = v
+                elif t == 9:
+                    et, cnt = struct.unpack("<IQ", f.read(12))
+                    if et == 8:
+                        for _ in range(cnt):
+                            string()
+                    else:
+                        f.seek(_SIZES[et] * cnt, 1)
+                elif t in _INTS:
+                    v, = struct.unpack(_INTS[t], f.read(_SIZES[t]))
+                    if want:
+                        out[k] = v
+                else:
+                    f.seek(_SIZES[t], 1)
+    except (OSError, KeyError, struct.error):
+        return out or None
+    return out
+
+
+# ---------------------------------------------------------------------------------------------------------- QEngine
+def qe_folder(path):
+    """The QEngine checkpoint folder `path` names (the folder, or a non-GGUF file in it), or None. A QEngine folder has
+    a config.json whose quantization_config.quant_method is "qengine", or, without that, QEngine's file layout."""
+    if os.path.isdir(path):
+        folder = path
+    elif os.path.isfile(path) and not path.lower().endswith(".gguf"):
+        folder = os.path.dirname(os.path.abspath(path))
+    else:
+        return None
+    try:
+        with open(os.path.join(folder, "config.json"), encoding="utf-8") as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if ((cfg.get("quantization_config") or {}).get("quant_method") or "").lower() == "qengine":
+        return os.path.realpath(folder)
+    if os.path.isfile(os.path.join(folder, "base.safetensors")) and \
+            glob.glob(os.path.join(glob.escape(folder), "experts-*.safetensors")):
+        return os.path.realpath(folder)
+    return None
+
+
+def is_pointer(kv):
+    return bool(kv) and kv.get("general.architecture") == POINTER_ARCH and "qengine.model_dir" in kv
+
+
+def pointer_path(pointer, kv, key):
+    """A path a QEngine pointer names (relative to the pointer's own folder), or None."""
+    v = kv.get(key)
+    if v is None:
+        return None
+    base = os.path.dirname(os.path.realpath(pointer))
+    return os.path.normpath(os.path.join(base, os.path.expanduser(str(v))))
+
+
+def pointer_target(pointer, kv):
+    """The folder a QEngine pointer names (qengine.model_dir)."""
+    return pointer_path(pointer, kv, "qengine.model_dir")
+
+
+def qemac_max_ctx(wrapper, folder):
+    """max_ctx of the QEmac profile for the folder's model_type (the settings qemac-llama-server-mc itself reads: the
+    user's profiles.json, else the release's default), or None."""
+    try:
+        with open(os.path.join(folder, "config.json"), encoding="utf-8") as f:
+            mtype = json.load(f).get("model_type")
+    except (OSError, ValueError):
+        return None
+    here = os.path.dirname(os.path.realpath(wrapper))
+    data = os.path.expanduser(os.environ.get("QEMAC_DATA", "~/Library/Application Support/QEmac"))
+    cands = [os.environ["QEMAC_CONFIG"]] if os.environ.get("QEMAC_CONFIG") else []
+    cands += [os.path.join(data, "profiles.json"), os.path.join(here, "..", "profiles.json"),
+              os.path.join(here, "qemac-profiles.json")]
+    for p in cands:
+        p = os.path.expanduser(p)
+        if os.path.isfile(p) and os.path.getsize(p) > 0:
+            try:
+                with open(p, encoding="utf-8") as f:
+                    v = ((json.load(f).get("profiles") or {}).get(mtype or "") or {}).get("max_ctx")
+                return int(v) if v else None
+            except (OSError, ValueError, AttributeError, TypeError):
+                return None
+    return None
+
+
+def capped_ctx(argv, limit):
+    """argv with a -c / --ctx-size above `limit` lowered to it, and the value asked for (None when unchanged)."""
+    out = list(argv)
+    for i, a in enumerate(out):
+        k, eq, v = a.partition("=")
+        if k not in ("-c", "--ctx-size"):
+            continue
+        if eq:
+            j, val = i, v
+        elif i + 1 < len(out):
+            j, val = i + 1, out[i + 1]
+        else:
+            continue
+        try:
+            n = int(val)
+        except ValueError:
+            continue
+        if n > limit:
+            out[j] = f"{k}={limit}" if eq else str(limit)
+            return out, n
+    return out, None
+
+
+# ----------------------------------------------------------------------------------------------------------- engines
+def find(key):
+    """The first installed wrapper of an engine (its environment override first), or None."""
+    _, env, paths = ENGINES[key]
+    for p in ([os.environ[env]] if os.environ.get(env) else []) + paths:
+        p = os.path.expanduser(p)
+        if os.path.isfile(p) and os.access(p, os.X_OK) and os.path.realpath(p) != SELF:
+            return p
+    return None
+
+
+def version(wrapper):
+    real = os.path.dirname(os.path.realpath(wrapper))
+    for p in (os.path.join(real, "RELEASE-VERSION"), os.path.join(real, "..", "RELEASE-VERSION")):
+        try:
+            with open(p, encoding="utf-8") as f:
+                return f.read().strip()
+        except OSError:
+            continue
+    return "checkout"
+
+
+def strata_archs(wrapper):
+    """The GGUF architectures PolyStrata-mc has profiles for: the user's profiles.json, else the release's default (the
+    file strata-llama-server-mc itself reads and copies)."""
+    data = os.path.expanduser(os.environ.get("POLYSTRATA_MC_DATA", "~/Library/Application Support/PolyStrata-mc"))
+    here = os.path.dirname(os.path.realpath(wrapper))
+    for p in (os.path.join(data, "profiles.json"), os.path.join(here, "..", "profiles.json"),
+              os.path.join(here, "profiles.json")):
+        if os.path.isfile(p) and os.path.getsize(p) > 0:
+            try:
+                with open(p, encoding="utf-8") as f:
+                    return set((json.load(f).get("profiles") or {}).keys()), p
+            except (OSError, ValueError, AttributeError) as e:
+                emit("W", f"cannot read PolyStrata-mc's settings {p}: {e}")
+                return set(), p
+    return set(), None
+
+
+def with_model(argv, folder):
+    """argv with the model argument (-m X, --model X, --model=X) replaced by `folder`."""
+    out = list(argv)
+    for i, a in enumerate(out):
+        if a in ("-m", "--model") and i + 1 < len(out):
+            out[i + 1] = folder
+            return out
+        if a.startswith(("-m=", "--model=")):
+            out[i] = a.split("=", 1)[0] + "=" + folder
+            return out
+    return out
+
+
+def parse(argv):
+    """ToshLLM's -m (both `-m X` and `-m=X`); None for a tool call."""
+    model = None
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in TOOL_CALLS:
+            return None
+        k, _, v = a.partition("=")
+        if k in ("-m", "--model") and v:
+            model = v
+        elif a in ("-m", "--model") and i + 1 < len(argv):
+            model = argv[i + 1]
+            i += 1
+        i += 1
+    return {"model": model}
+
+
+def run(key, wrapper, argv, env_extra=None):
+    env = dict(os.environ)
+    env[GUARD] = key
+    env.update(env_extra or {})
+    if DRY:
+        print(json.dumps({"engine": key, "exe": wrapper, "args": argv, "env": env_extra or {}}, indent=1))
+        sys.exit(0)
+    try:
+        os.execve(wrapper, [wrapper] + argv, env)
+    except OSError as e:
+        fail(f"could not start {ENGINES[key][0]} ({wrapper}): {e}")
+
+
+LAUNCH_LOGS = {"qemac": ("QEMAC_LOG", "~/Library/Logs/QEmac/qemac-launch.log"),
+               "strata": (None, "~/Library/Logs/PolyStrata-mc/toshllm-launch.log")}
+
+
+def last_reason(key):
+    """The last line of an engine's launch log (where its wrapper writes why it handed a model on), without the time."""
+    env, default = LAUNCH_LOGS.get(key, (None, None))
+    path = os.path.expanduser((os.environ.get(env) if env else None) or default or "")
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, os.path.getsize(path) - 4096))
+            line = f.read().decode("utf-8", "replace").strip().splitlines()[-1]
+    except (OSError, IndexError):
+        return f"see {path}"
+    parts = line.split(" ", 2)
+    return parts[2] if len(parts) == 3 and parts[0][:1].isdigit() else line
+
+
+def llama(argv, why=None, quiet=False):
+    exe = find("llama")
+    if not exe:
+        fail("no llama.cpp engine is installed: llama-server-mc was not found in " +
+             ", ".join(ENGINES["llama"][2]) + " (install llama-mc)")
+    if not quiet:
+        emit("I", f"llama.cpp {version(exe)} ({exe})" + (f": {why}" if why else ""))
+    run("llama", exe, argv)
+
+
+def main():
+    argv = sys.argv[1:]
+    got = parse(argv)
+    if got is None:                     # --version, --list-devices...: llama.cpp answers, and nothing else is printed
+        return llama(argv, quiet=True)
+    handed = os.environ.get(GUARD)
+    model = got["model"]
+    if handed:
+        # QEmac or PolyStrata-mc did not take the model and handed it back (their fallback is this program): say why,
+        # from the engine's own launch log, and give a GGUF to llama.cpp; a QEngine model has nowhere else to go
+        name, reason = ENGINES.get(handed, (handed, None, None))[0], last_reason(handed)
+        if model and (qe_folder(model) or is_pointer(gguf_kv(model) if os.path.isfile(model) else None)):
+            fail(f"failed to load model: QEmac did not run {os.path.basename(model.rstrip('/'))}: {reason}")
+        emit("W", f"{name} did not run the model ({reason}): handing it to llama.cpp")
+        return llama(argv)
+    if not model:
+        return llama(argv, "no model named (-m)")
+    if not os.path.exists(model):
+        fail(f"failed to load model: {model} does not exist")
+
+    kv = gguf_kv(model) if os.path.isfile(model) else None
+    arch = (kv or {}).get("general.architecture")
+    pointer = is_pointer(kv)
+    folder = None
+    if pointer:
+        target = pointer_target(model, kv)
+        folder = qe_folder(target)
+        if not folder:
+            fail(f"failed to load model: the QEngine pointer {model} names {target}, which is not a QEngine "
+                 "checkpoint folder (moved or deleted? make the pointer again with QEmac's qemac-make-pointer)")
+    elif kv is None:
+        folder = qe_folder(model)
+
+    if folder:
+        wrapper = find("qemac")
+        if not wrapper:
+            fail(f"failed to load model: {os.path.basename(folder)} is a QEngine model, and QEmac is not installed "
+                 "(qemac-llama-server-mc was not found in " + ", ".join(ENGINES["qemac"][2]) + ")")
+        emit("I", f"QEmac {version(wrapper)} ({wrapper}): QEngine folder {folder}" +
+             (f" (pointer {os.path.basename(model)})" if pointer else ""))
+        args = with_model(argv, folder)
+        limit = qemac_max_ctx(wrapper, folder)
+        if limit:
+            args, asked = capped_ctx(args, limit)
+            if asked:
+                emit("W", f"context {asked} is above QEmac's limit for this model ({limit}, max_ctx of its profile: "
+                     f"every expert on the card with drafting): using {limit}")
+        # a projector beside the pointer is ToshLLM's to pass or not (its vision switch); the pointer's is added only
+        # when ToshLLM has none it could pair
+        beside = glob.glob(os.path.join(glob.escape(os.path.dirname(os.path.abspath(model))), "*mmproj*.gguf"))
+        if pointer and not beside and "--mmproj" not in args and not any(a.startswith("--mmproj=") for a in args):
+            mmproj = pointer_path(model, kv, "qengine.mmproj")
+            if mmproj and os.path.isfile(mmproj):
+                args += ["--mmproj", mmproj]
+                emit("I", f"vision projector from the pointer: {mmproj}")
+            elif mmproj:
+                emit("W", f"the pointer's vision projector {mmproj} is missing: images are off")
+        return run("qemac", wrapper, args, {"QEMAC_FALLBACK_SERVER": SELF})
+
+    wrapper = find("strata")
+    if arch == POINTER_ARCH:            # a "qengine" GGUF without qengine.model_dir: not something any engine runs
+        fail(f"failed to load model: {model} is a QEngine pointer without qengine.model_dir (make it again "
+             "with QEmac's qemac-make-pointer)")
+    if arch and wrapper:
+        archs, source = strata_archs(wrapper)
+        if arch in archs:
+            emit("I", f"PolyStrata-mc {version(wrapper)} ({wrapper}): {os.path.basename(model)}, architecture {arch} "
+                 f"has a profile in {source}")
+            return run("strata", wrapper, argv, {"STRATA_FALLBACK_SERVER": SELF})
+        return llama(argv, f"architecture {arch or 'unknown'} has no PolyStrata-mc profile")
+    return llama(argv, "PolyStrata-mc is not installed" if arch else f"{os.path.basename(model)} is not a GGUF file")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
