@@ -51,7 +51,8 @@ The bundled engine, `ToshLLM.app/Contents/Resources/bin/llama-server`, is a load
 
 - **Finding engines:** it looks in `$HOME/.local/bin`, `/usr/local/bin` and each engine's install folder. Without PolyStrata-mc, its models go to llama.cpp. Without QEmac, a QEngine model fails to start, and the log says QEmac is missing.
 - **Settings:** it passes ToshLLM's command line to the engine unchanged, including your **Extra arguments**. For QEmac it swaps a pointer for the folder it names, adds the pointer's vision projector, and lowers a context above QEmac's limit for the model; the log says when it does.
-- **Engine name:** the server card's **Configured engine** shows the engine that is running: **QEngine** (QEmac 0.1.2 or later), **PolyStrata** or **llama.cpp**. The context shown is the one the engine loaded, which can differ from the context setting when **Extra arguments** or an engine's own profile sets it.
+- **Engine name:** the server card's **Configured engine** shows the engine that is running: **QEngine** (QEmac 0.1.2 or later), **PolyStrata** or **llama.cpp**.
+- **Context window:** the server card shows the context window the engine actually loaded, not just the context setting. The setting offers 128K, 256K and 512K; if **Extra arguments** overrides it (for example `-c 220160`), or an engine's profile sets its own limit, the card shows that real size, such as **215K context**. While the server is starting or stopped, it shows the setting.
 - **Logs:** its messages appear in the server log in llama.cpp's format, so ToshLLM's diagnosis reads them. A copy goes to `~/Library/Logs/ToshLLM-mc/engine-launcher.log`.
 - **Fallback:** if PolyStrata-mc or QEmac can't run a model, the log says why. Models that llama.cpp can also load are handed to it; QEngine models aren't, because llama.cpp can't load them.
 
