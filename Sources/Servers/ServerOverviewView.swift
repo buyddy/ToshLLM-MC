@@ -49,7 +49,7 @@ struct ServerOverviewView: View {
                 Spacer(minLength: 0)
                 metric("square.stack.3d.up", value: name.quant.isEmpty ? "—" : name.quant, label: loc.t("Cuantización", "Quantization"))
                 Spacer(minLength: 0)
-                metric("cpu", value: ServerSettings.engineKind == "bundled" ? "llama.cpp" : loc.t("Personalizado", "Custom"), label: loc.t("Motor configurado", "Configured engine"))
+                metric("cpu", value: server.engineLabel ?? (ServerSettings.engineKind == "bundled" ? "llama.cpp" : loc.t("Personalizado", "Custom")), label: loc.t("Motor configurado", "Configured engine"))
             }
             if let plan = server.autoPlan {
                 VStack(alignment: .leading, spacing: 4) {

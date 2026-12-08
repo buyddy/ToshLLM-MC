@@ -1996,6 +1996,8 @@ final class ServerController: ObservableObject {
     @Published var genSpeed: Double?
     @Published var genHistory: [Double] = []
     @Published var requestCount = 0
+    /// The running engine's /props `build_info` ("QEngine 1.7.4 (QEmac 0.1.1)", "PolyStrata 0.2.0"; llama-server: "b1234-abc").
+    @Published private(set) var engineBuild: String?
     @Published private(set) var startedAt: Date?
     @Published var dflashWarning: DflashRuntimeWarning?
     /// Model whose running engine actually has DFlash engaged, nil otherwise.
@@ -2176,6 +2178,7 @@ final class ServerController: ObservableObject {
         genSpeed = nil
         genHistory = []
         requestCount = 0
+        engineBuild = nil
         currentPort = settings.port
         discoveryEnabled = settings.effectiveLocalNetworkDiscovery
         stopDiscovery()
@@ -2674,6 +2677,26 @@ final class ServerController: ObservableObject {
 
     private var isFailed: Bool { if case .failed = state { return true }; return false }
 
+    /// Reads `build_info` from /props: the engine the launcher actually started (the bundled llama-server may hand the
+    /// model to another engine).
+    private func fetchEngineBuild(port: Int) async {
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/props")!, timeoutInterval: 10)
+        if let key = ServerSettings.activeAPIKey() { request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization") }
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let props = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let build = props["build_info"] as? String else { return }
+        await MainActor.run { self.engineBuild = build }
+    }
+
+    /// The engine's own name and version for the overview ("QEngine 1.7.4"), nil for llama-server (its build_info is a
+    /// build number) or when the engine reports none.
+    var engineLabel: String? {
+        guard state == .running, let b = engineBuild?.trimmingCharacters(in: .whitespaces), !b.isEmpty,
+              b.range(of: #"^b[0-9]+"#, options: .regularExpression) == nil else { return nil }
+        return b.components(separatedBy: " (").first
+    }
+
     private func watchHealth(port: Int) {
         healthTask?.cancel()
         healthTask = Task { [weak self] in
@@ -2689,6 +2712,7 @@ final class ServerController: ObservableObject {
                         self?.startDiscoveryIfNeeded(port: port)
                         self?.startDflashMemoryCheck()
                     }
+                    await self?.fetchEngineBuild(port: port)
                     // Pre-warm slot 0 with the last session's prefix so an external
                     // client's first request skips the multi-minute cold prefill.
                     await self?.restoreExternalSlot(port: port)
