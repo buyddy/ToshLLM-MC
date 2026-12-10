@@ -14,6 +14,16 @@ final class SpeechDictationController: ObservableObject {
     @Published private(set) var isTranscribing = false
     @Published private(set) var statusText: String?
     @Published private(set) var isModelKeptLoaded = false
+    @Published private(set) var serviceState: WhisperServiceState = .stopped
+    @Published private(set) var serviceError: String?
+    /// Port the running service listens on; only meaningful while it is up.
+    @Published private(set) var servicePort = SpeechDictationController.defaultServicePort
+    @Published private(set) var serviceLAN = false
+    /// This Mac's LAN address, resolved when the service is exposed on the network.
+    @Published private(set) var serviceLANAddress: String?
+    /// The user asked for the service to stay up. Residency changes driven by the
+    /// load policy or the chat engine must not tear it down; only stop/shutdown do.
+    @Published private(set) var servicePinned = false
     @Published var error: String?
 
     private var recorder: AVAudioRecorder?
@@ -22,6 +32,8 @@ final class SpeechDictationController: ObservableObject {
     private var serverErrorPipe: Pipe?
     private var serverModelURL: URL?
     private var serverGPUIndex: Int?
+    private var serverLAN = false
+    private var discoveryService: NetService?
     private var serverStartTask: Task<Void, Error>?
     private var inferenceTask: URLSessionDataTask?
     private var audioURL: URL?
@@ -30,7 +42,17 @@ final class SpeechDictationController: ObservableObject {
     private var onText: ((String) -> Void)?
     private var onFailure: (() -> Void)?
     private var transcriptionID: UUID?
-    private static let serverPort = 18_091
+
+    /// Fixed port for the persistent service; the voice tab can override it.
+    nonisolated static let defaultServicePort = 18_091
+
+    /// The persisted service options. LAN stays off unless asked for: whisper-server
+    /// has no authentication, so exposing it is an explicit choice.
+    nonisolated static func serviceOptions() -> (lan: Bool, port: Int) {
+        let lan = UserDefaults.standard.bool(forKey: SettingsKeys.whisperServiceLAN)
+        let configured = UserDefaults.standard.integer(forKey: SettingsKeys.whisperServicePort)
+        return (lan, configured > 0 ? configured : defaultServicePort)
+    }
 
     nonisolated static var binary: String {
         CUDAJobRouting.mediaBinary("whisper-cli", backend: .metal)
@@ -194,7 +216,7 @@ final class SpeechDictationController: ObservableObject {
 
     private func runWhisper(audioURL: URL, modelURL: URL, gpuIndex: Int,
                             loadPolicy: WhisperLoadPolicy, withTimestamps: Bool) {
-        if loadPolicy == .alwaysLoaded {
+        if loadPolicy == .alwaysLoaded || serviceState.isActive {
             runWithPersistentServer(audioURL: audioURL, modelURL: modelURL,
                                     gpuIndex: gpuIndex, withTimestamps: withTimestamps)
             return
@@ -246,16 +268,82 @@ final class SpeechDictationController: ObservableObject {
         }
     }
 
+    // MARK: - Persistent service
+
+    /// Up and holding the model, so the next job starts without a load step.
+    var isServiceReady: Bool { serviceState.isReady }
+
+    /// The endpoint another machine uses: loopback while the service is private,
+    /// this Mac's LAN address once it is exposed on the network.
+    var serviceEndpointURL: URL? {
+        guard serviceState.isActive else { return nil }
+        let host = Self.serviceDisplayHost(lan: serviceLAN, lanAddress: serviceLANAddress)
+        return Self.serviceEndpointURL(host: host, port: servicePort)
+    }
+
+    /// The address to show for a running service. A private service is loopback; an
+    /// exposed one needs a LAN address, falling back to loopback until one resolves.
+    nonisolated static func serviceDisplayHost(lan: Bool, lanAddress: String?) -> String {
+        lan ? (lanAddress ?? "127.0.0.1") : "127.0.0.1"
+    }
+
+    nonisolated static func serviceEndpointURL(host: String, port: Int) -> URL? {
+        URL(string: "http://\(host):\(port)/inference")
+    }
+
+    /// Start the service and keep the model resident, whether or not work is queued.
+    func startService(modelURL: URL, gpuIndex: Int, lan: Bool, port: Int) {
+        guard Self.persistentEngineInstalled else {
+            serviceState = .failed("No se encontró el servicio persistente de Whisper.cpp / the persistent Whisper.cpp service is missing.")
+            return
+        }
+        guard !serviceState.isReady else { return }
+        servicePinned = true
+        serviceError = nil
+        Task {
+            do {
+                try await ensureServer(modelURL: modelURL, gpuIndex: gpuIndex, lan: lan, port: port)
+                serviceError = nil
+            } catch is CancellationError {
+                // Stopped while loading: not a failure. stopService already set .stopped.
+            } catch {
+                serviceState = .failed(error.localizedDescription)
+                serviceError = error.localizedDescription
+            }
+        }
+    }
+
+    /// Stop the service, releasing the model and its VRAM.
+    func stopService() {
+        servicePinned = false
+        serviceError = nil
+        unloadPersistentModel()
+    }
+
+    /// Bring the service up at launch when the voice tab asked for it, so it is
+    /// ready before the first job instead of loading on demand.
+    func startOnLaunchIfEnabled(modelURL: URL, gpuIndex: Int) {
+        guard UserDefaults.standard.bool(forKey: SettingsKeys.whisperServiceAutoStart),
+              Self.persistentEngineInstalled,
+              FileManager.default.fileExists(atPath: modelURL.path) else { return }
+        let options = Self.serviceOptions()
+        startService(modelURL: modelURL, gpuIndex: gpuIndex, lan: options.lan, port: options.port)
+    }
+
     func preload(modelURL: URL, gpuIndex: Int) {
         guard Self.persistentEngineInstalled else {
             error = "No se encontró el servicio persistente de Whisper.cpp / the persistent Whisper.cpp service is missing."
             return
         }
+        let options = Self.serviceOptions()
         Task {
             do {
                 statusText = "Cargando Whisper en la GPU… / Loading Whisper on the GPU…"
-                try await ensureServer(modelURL: modelURL, gpuIndex: gpuIndex)
+                try await ensureServer(modelURL: modelURL, gpuIndex: gpuIndex,
+                                       lan: options.lan, port: options.port)
                 statusText = nil
+            } catch is CancellationError {
+                statusText = nil   // unloaded while loading: nothing to report
             } catch {
                 statusText = nil
                 self.error = error.localizedDescription
@@ -272,15 +360,48 @@ final class SpeechDictationController: ObservableObject {
         serverErrorPipe = nil
         serverModelURL = nil
         serverGPUIndex = nil
+        serverLAN = false
+        stopDiscovery()
         isModelKeptLoaded = false
+        serviceState = .stopped
     }
 
-    func shutdown() {
+    /// Tear down for an engine change or a new job, but leave a service the user
+    /// started up: it is meant to stay ready between jobs.
+    func shutdownPreservingService() {
+        shutdown(keepService: servicePinned)
+    }
+
+    /// `keepService` leaves an explicitly started service up: a new job reuses it
+    /// instead of paying the load step again.
+    func shutdown(keepService: Bool = false) {
         // Shutdown must not advance the transcription queue.
         onText = nil
         onFailure = nil
         cancel()
-        unloadPersistentModel()
+        if !keepService { unloadPersistentModel() }
+    }
+
+    /// Advertise the service over Bonjour so neighbours can find it by name.
+    private func startDiscoveryIfNeeded(port: Int) {
+        stopDiscovery()
+        guard serviceLAN else { return }
+        let service = NetService(domain: "local.", type: "_http._tcp.",
+                                 name: "\(AppInfo.name) Whisper", port: Int32(port))
+        let txt: [String: Data] = [
+            "path": Data("/inference".utf8),
+            "protocol": Data("whisper".utf8),
+            // whisper-server has no auth: say so, so nobody assumes it is protected.
+            "auth": Data("none".utf8),
+        ]
+        service.setTXTRecord(NetService.data(fromTXTRecord: txt))
+        service.publish()
+        discoveryService = service
+    }
+
+    private func stopDiscovery() {
+        discoveryService?.stop()
+        discoveryService = nil
     }
 
     private func runWithPersistentServer(audioURL: URL, modelURL: URL,
@@ -295,13 +416,15 @@ final class SpeechDictationController: ObservableObject {
         let runID = UUID()
         transcriptionID = runID
         timestampedOutput = withTimestamps
-        statusText = isModelKeptLoaded
+        statusText = isServiceReady
             ? "Transcribiendo en la GPU… / Transcribing on the GPU…"
             : "Cargando Whisper en la GPU… / Loading Whisper on the GPU…"
         isTranscribing = true
+        let options = Self.serviceOptions()
         Task {
             do {
-                try await ensureServer(modelURL: modelURL, gpuIndex: gpuIndex)
+                try await ensureServer(modelURL: modelURL, gpuIndex: gpuIndex,
+                                       lan: options.lan, port: options.port)
                 guard transcriptionID == runID else { return }
                 statusText = "Transcribiendo en la GPU… / Transcribing on the GPU…"
                 try submitToServer(audioURL: audioURL, runID: runID,
@@ -312,15 +435,18 @@ final class SpeechDictationController: ObservableObject {
         }
     }
 
-    private func ensureServer(modelURL: URL, gpuIndex: Int) async throws {
+    private func ensureServer(modelURL: URL, gpuIndex: Int, lan: Bool, port: Int) async throws {
         let normalizedGPU = CUDAGPUIdentity.isCUDAID(gpuIndex) ? gpuIndex
             : (CUDAJobRouting.metalDevice(gpuIndex)?.index ?? 0)
+        // Already up with the same model, GPU and network options: reuse it.
         if serverProcess?.isRunning == true,
            serverModelURL == modelURL, serverGPUIndex == normalizedGPU,
+           serverLAN == lan, servicePort == port,
            isModelKeptLoaded { return }
         if let serverStartTask {
             try await serverStartTask.value
-            if serverModelURL == modelURL, serverGPUIndex == normalizedGPU { return }
+            if serverModelURL == modelURL, serverGPUIndex == normalizedGPU,
+               serverLAN == lan, servicePort == port { return }
         }
         guard let launch = Self.whisperLaunch(gpuIndex: gpuIndex, persistent: true) else {
             throw CocoaError(.executableLoad, userInfo: [
@@ -329,6 +455,13 @@ final class SpeechDictationController: ObservableObject {
         }
 
         unloadPersistentModel()
+        // whisper-server has no authentication, so 0.0.0.0 is only ever asked for
+        // explicitly; otherwise the service stays on loopback.
+        let bindHost = lan ? "0.0.0.0" : "127.0.0.1"
+        serviceLAN = lan
+        servicePort = port
+        serviceLANAddress = lan ? LocalNetworkAddress.primaryIPv4() : nil
+        serviceState = .starting
         let task = Task { @MainActor in
             let server = Process()
             server.executableURL = URL(fileURLWithPath: launch.binary)
@@ -338,7 +471,7 @@ final class SpeechDictationController: ObservableObject {
                 "-dev", String(launch.ordinal),
                 "-t", String(max(1, min(8, ProcessInfo.processInfo.activeProcessorCount))),
                 "-bs", "5", "-bo", "5",
-                "--host", "127.0.0.1", "--port", String(Self.serverPort)
+                "--host", bindHost, "--port", String(port)
             ]
             server.environment = launch.environment
             server.standardOutput = FileHandle.nullDevice
@@ -349,13 +482,17 @@ final class SpeechDictationController: ObservableObject {
                 guard !data.isEmpty, let line = String(data: data, encoding: .utf8) else { return }
                 AppLog.speech.debug("Whisper service: \(line, privacy: .public)")
             }
-            server.terminationHandler = { [weak self] _ in
+            server.terminationHandler = { [weak self] completed in
                 Task { @MainActor in
                     guard let self, self.serverProcess === server else { return }
                     self.serverProcess = nil
                     self.serverModelURL = nil
                     self.serverGPUIndex = nil
+                    self.serverLAN = false
+                    self.stopDiscovery()
                     self.isModelKeptLoaded = false
+                    self.serviceState = completed.terminationStatus == 0 ? .stopped : .failed(
+                        "Whisper.cpp dejó de ejecutarse (código \(completed.terminationStatus)) / Whisper.cpp stopped running (code \(completed.terminationStatus)).")
                 }
             }
             try server.run()
@@ -364,7 +501,9 @@ final class SpeechDictationController: ObservableObject {
             serverModelURL = modelURL
             serverGPUIndex = normalizedGPU
 
-            let readyURL = URL(string: "http://127.0.0.1:\(Self.serverPort)/")!
+            // Always probe loopback: this Mac talks to its own service even when
+            // the service is bound for the network.
+            let readyURL = URL(string: "http://127.0.0.1:\(port)/")!
             for _ in 0..<600 {
                 try Task.checkCancellation()
                 guard server.isRunning else {
@@ -376,6 +515,9 @@ final class SpeechDictationController: ObservableObject {
                 if let (_, response) = try? await URLSession.shared.data(for: request),
                    (response as? HTTPURLResponse)?.statusCode == 200 {
                     isModelKeptLoaded = true
+                    serviceState = .running
+                    startDiscoveryIfNeeded(port: port)
+                    AppLog.speech.info("Whisper service ready on \(bindHost):\(port, privacy: .public)")
                     return
                 }
                 try await Task.sleep(for: .milliseconds(100))
@@ -383,7 +525,9 @@ final class SpeechDictationController: ObservableObject {
             throw URLError(.timedOut)
         }
         serverStartTask = task
-        defer { serverStartTask = nil }
+        // Only clear our own task: after a stop and a quick restart, the newer start
+        // owns serverStartTask, and stop must still be able to cancel it.
+        defer { if serverStartTask == task { serverStartTask = nil } }
         try await task.value
     }
 
@@ -406,7 +550,7 @@ final class SpeechDictationController: ObservableObject {
         body.append(audio)
         append("\r\n--\(boundary)--\r\n")
 
-        let url = URL(string: "http://127.0.0.1:\(Self.serverPort)/inference")!
+        let url = URL(string: "http://127.0.0.1:\(servicePort)/inference")!
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = 3_600

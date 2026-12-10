@@ -31,6 +31,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Here and not when the chat window appears: a login item may open the app with
         // its window minimized or hidden.
         AppObjects.shared.server.startOnLaunchIfEnabled()
+        // The voice tab's service can come up before any window appears, so the
+        // first job never pays the load step.
+        let gpuIndex = UserDefaults.standard.object(forKey: SettingsKeys.gpuIndex) as? Int ?? -1
+        SpeechDictationController.shared.startOnLaunchIfEnabled(
+            modelURL: AppObjects.shared.models.selectedWhisperModelURL, gpuIndex: gpuIndex)
     }
 
     func applicationWillTerminate(_ notification: Notification) {

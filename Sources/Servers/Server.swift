@@ -2552,7 +2552,8 @@ final class ServerController: ObservableObject {
 
     func stop() {
         AudioStudioController.shared.shutdown()
-        SpeechDictationController.shared.shutdown()
+        // A started Whisper service is independent of the engine; keep it ready.
+        SpeechDictationController.shared.shutdownPreservingService()
         AppleSpeechDictationController.shared.shutdown()
         healthTask?.cancel()
         dflashMemoryTask?.cancel()
