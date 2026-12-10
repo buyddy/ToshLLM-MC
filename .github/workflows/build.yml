@@ -39,11 +39,22 @@ jobs:
   # twice on the same SHA.
   test:
     if: github.event_name == 'push' && github.ref_type == 'branch'
-    name: Unit tests
-    runs-on: macos-26
-    timeout-minutes: 20
+    name: Unit tests (Intel x86_64)
+    # ToshLLM MC ships for Intel Macs, so its tests run natively on Intel, not on
+    # Apple Silicon. macos-15-intel is GitHub's last Intel image (until ~Aug 2027).
+    runs-on: macos-15-intel
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v6
+      - name: Use Xcode 26 (the app needs the macOS 26 SDK)
+        run: |
+          xcode=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
+          if [ -z "$xcode" ]; then
+            echo "::error::No Xcode 26 on this runner"; ls -d /Applications/Xcode*.app; exit 1
+          fi
+          sudo xcode-select -s "$xcode"
+          xcodebuild -version
+          uname -m
       - run: swift test
       - name: Math helper tests
         run: |
