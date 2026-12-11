@@ -411,6 +411,108 @@ final class WhisperTranscriptTests: XCTestCase {
     }
 }
 
+// MARK: - Persistent Whisper service
+
+final class WhisperServiceTests: XCTestCase {
+    /// Run `body` with the service options set, then put the user's values back.
+    private func withServiceOptions(lan: Any? = nil, port: Any? = nil,
+                                    body: () throws -> Void) rethrows {
+        let defaults = UserDefaults.standard
+        let keys = [SettingsKeys.whisperServiceLAN, SettingsKeys.whisperServicePort]
+        let previous = keys.map { defaults.object(forKey: $0) }
+        defer {
+            for (key, value) in zip(keys, previous) {
+                if let value { defaults.set(value, forKey: key) } else { defaults.removeObject(forKey: key) }
+            }
+        }
+        if let lan { defaults.set(lan, forKey: SettingsKeys.whisperServiceLAN) }
+        else { defaults.removeObject(forKey: SettingsKeys.whisperServiceLAN) }
+        if let port { defaults.set(port, forKey: SettingsKeys.whisperServicePort) }
+        else { defaults.removeObject(forKey: SettingsKeys.whisperServicePort) }
+        try body()
+    }
+
+    /// whisper-server has no authentication, so an unset option must stay private.
+    func testWhisperServiceOptionsDefaultToLoopbackAndDefaultPort() throws {
+        try withServiceOptions {
+            let options = SpeechDictationController.serviceOptions()
+            XCTAssertFalse(options.lan)
+            XCTAssertEqual(options.port, SpeechDictationController.defaultServicePort)
+        }
+    }
+
+    func testWhisperServiceOptionsReadLANAndPort() throws {
+        try withServiceOptions(lan: true, port: 19_091) {
+            let options = SpeechDictationController.serviceOptions()
+            XCTAssertTrue(options.lan)
+            XCTAssertEqual(options.port, 19_091)
+        }
+    }
+
+    /// A cleared port field must not hand the service port 0.
+    func testWhisperServiceOptionsFallBackForUnusablePort() throws {
+        for value: Any in [0, -1, "not a number"] {
+            try withServiceOptions(port: value) {
+                XCTAssertEqual(SpeechDictationController.serviceOptions().port,
+                               SpeechDictationController.defaultServicePort)
+            }
+        }
+    }
+
+    func testWhisperServiceStateHelpers() {
+        XCTAssertFalse(WhisperServiceState.stopped.isActive)
+        XCTAssertTrue(WhisperServiceState.starting.isStarting)
+        XCTAssertTrue(WhisperServiceState.starting.isActive)
+        XCTAssertTrue(WhisperServiceState.running.isReady)
+        XCTAssertTrue(WhisperServiceState.running.isActive)
+        XCTAssertFalse(WhisperServiceState.failed("boom").isActive)
+        XCTAssertEqual(WhisperServiceState.failed("a"), WhisperServiceState.failed("a"))
+        XCTAssertNotEqual(WhisperServiceState.failed("a"), WhisperServiceState.failed("b"))
+    }
+
+    func testLocalNetworkAddressClassifiesPrivateRanges() {
+        for lan in ["10.0.0.5", "10.255.255.254", "172.16.0.1", "172.31.255.9",
+                    "192.168.1.20", "192.168.0.1"] {
+            XCTAssertTrue(LocalNetworkAddress.isPrivateLAN(lan), lan)
+        }
+        // Outside RFC1918, and near-misses on the 172.16/12 boundary.
+        for publicAddress in ["172.15.0.1", "172.32.0.1", "192.169.1.1", "8.8.8.8",
+                              "127.0.0.1", "1.2.3", "not an address"] {
+            XCTAssertFalse(LocalNetworkAddress.isPrivateLAN(publicAddress), publicAddress)
+        }
+    }
+
+    /// Tunnels and loopback are never the address a neighbour would reach.
+    func testLocalNetworkAddressSkipsVirtualInterfaces() {
+        for name in ["utun0", "utun3", "awdl0", "llw0", "bridge0", "gif0", "stf0", "lo0"] {
+            XCTAssertTrue(LocalNetworkAddress.isVirtualInterface(name), name)
+        }
+        for name in ["en0", "en1", "wlan0"] {
+            XCTAssertFalse(LocalNetworkAddress.isVirtualInterface(name), name)
+        }
+    }
+
+    /// A private service is only ever shown on loopback, exposed or not.
+    func testWhisperServiceDisplayHostStaysLoopbackWhilePrivate() {
+        XCTAssertEqual(SpeechDictationController.serviceDisplayHost(lan: false, lanAddress: "192.168.1.20"),
+                       "127.0.0.1")
+        XCTAssertEqual(SpeechDictationController.serviceDisplayHost(lan: true, lanAddress: "192.168.1.20"),
+                       "192.168.1.20")
+        // Exposed before an address resolves: loopback rather than a broken URL.
+        XCTAssertEqual(SpeechDictationController.serviceDisplayHost(lan: true, lanAddress: nil),
+                       "127.0.0.1")
+    }
+
+    /// Other machines post audio to /inference on the service port.
+    func testWhisperServiceEndpointAddressesTheInferencePath() throws {
+        let url = try XCTUnwrap(
+            SpeechDictationController.serviceEndpointURL(host: "192.168.1.20", port: 19_091))
+        XCTAssertEqual(url.absoluteString, "http://192.168.1.20:19091/inference")
+        XCTAssertEqual(url.path, "/inference")
+        XCTAssertEqual(url.port, 19_091)
+    }
+}
+
 // MARK: - Memory estimator
 
 final class EstimatorTests: XCTestCase {
@@ -1055,12 +1157,14 @@ final class ImageGenTests: XCTestCase {
         var c = ImageInstanceConfig()
         c.gpuIndex = 0
         c.auxGPUIndex = 1
-        XCTAssertEqual(c.auxGPU(gpuCount: 2), 1)
-        XCTAssertNil(c.auxGPU(gpuCount: 1))    // slot gone (GPU unplugged)
+        let twoMetal: Set<Int> = [0, 1]
+        XCTAssertEqual(c.auxGPU(gpuCount: 2, metalIndices: twoMetal), 1)
+        XCTAssertNil(c.auxGPU(gpuCount: 1, metalIndices: twoMetal))    // slot gone (GPU unplugged)
+        XCTAssertNil(c.auxGPU(gpuCount: 2, metalIndices: [0]))         // aux is a CUDA card
         c.auxGPUIndex = 0
-        XCTAssertNil(c.auxGPU(gpuCount: 2))    // same as main = split off
+        XCTAssertNil(c.auxGPU(gpuCount: 2, metalIndices: twoMetal))    // same as main = split off
         c.auxGPUIndex = -1
-        XCTAssertNil(c.auxGPU(gpuCount: 2))
+        XCTAssertNil(c.auxGPU(gpuCount: 2, metalIndices: twoMetal))
     }
 }
 
@@ -3126,6 +3230,20 @@ final class RouterModeTests: XCTestCase {
         XCTAssertFalse(args.contains("-c"), "the selected model's context would reach every model")
         XCTAssertTrue(args.contains("--made-up"), "what the preset can't carry keeps going where it went before")
         XCTAssertFalse(s.routerPresetINI(modelPaths: [s.modelPath], ncmoeByPath: [:]).contains("made-up"))
+    }
+
+    // Automatic context: no -c (nor ctx-size in the router preset), so the engine picks its own
+    func testAutomaticContextPassesNoContextToTheEngine() {
+        var s = makeSettings(routerMode: false)
+        s.modelPath = "/models/auto-\(UUID().uuidString).gguf"
+        s.ctx = 16384
+        s.contextAutomatic = true
+        XCTAssertFalse(s.arguments.contains("-c"))
+        XCTAssertFalse(s.routerPresetINI(modelPaths: [s.modelPath], ncmoeByPath: [:]).contains("ctx-size"))
+        s.contextAutomatic = false
+        let args = s.arguments
+        XCTAssertEqual(args.firstIndex(of: "-c").map { args[$0 + 1] }, "16384")
+        XCTAssertTrue(s.routerPresetINI(modelPaths: [s.modelPath], ncmoeByPath: [:]).contains("ctx-size = "))
     }
 
     func testRouterPresetAliasCollisionIsDisambiguated() {

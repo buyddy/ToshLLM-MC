@@ -446,10 +446,9 @@ struct ServerSettings {
         // Quantized KV requires FA, so it stays forced. Elsewhere the AMD kernel rides
         // on "auto": an explicit "1" would drop uncovered models to the CPU fallback.
         let faValue = kvNeedsFlashAttention ? "1" : (effectiveFaAmd ? "auto" : flashAttn)
-        var args = [
-            "-m", modelPath,
-            "-ngl", nglArgument,
-            "-c", String(ctx),
+        // Automatic context: no -c, so the engine picks (llama.cpp fits the largest context the memory holds; QEmac
+        // and PolyStrata use their profile's max_ctx)
+        var args = ["-m", modelPath, "-ngl", nglArgument] + (contextAutomatic ? [] : ["-c", String(ctx)]) + [
             "-t", String(threads),
             "-fa", faValue,
             "--host", effectiveLocalNetworkDiscovery ? "0.0.0.0" : "127.0.0.1",
@@ -664,11 +663,14 @@ struct ServerSettings {
             if seenAliases.contains(alias) { alias += "-\(abs(path.hashValue) % 1000)" }
             seenAliases.insert(alias)
 
-            let modelCtx = Self.routerCtx(forModel: path, requested: ctx, ncmoe: ncmoeByPath[path] ?? 0,
-                                          kvScale: Estimator.kvTypeScale(cacheTypeK),
-                                          reserveMB: vramReserveMB)
-            var lines = ["[\(alias)]", "model = \(path)", "n-gpu-layers = \(nglArgument)",
-                         "ctx-size = \(modelCtx)", "threads = \(threads)", "flash-attn = \(faValue)"]
+            var lines = ["[\(alias)]", "model = \(path)", "n-gpu-layers = \(nglArgument)"]
+            if !contextAutomatic {   // Automatic: no ctx-size, the engine picks (as `arguments` leaves out -c)
+                let modelCtx = Self.routerCtx(forModel: path, requested: ctx, ncmoe: ncmoeByPath[path] ?? 0,
+                                              kvScale: Estimator.kvTypeScale(cacheTypeK),
+                                              reserveMB: vramReserveMB)
+                lines.append("ctx-size = \(modelCtx)")
+            }
+            lines += ["threads = \(threads)", "flash-attn = \(faValue)"]
             if let target = fitTargetArguments.last { lines.append("fit-target = \(target)") }
             if let ncmoe = ncmoeByPath[path], ncmoe > 0 { lines.append("n-cpu-moe = \(ncmoe)") }
             if let mode = Self.loadMode(noMmap: noMmap, mlock: mlock) { lines.append("load-mode = \(mode)") }
@@ -2341,7 +2343,7 @@ final class ServerController: ObservableObject {
          GPUs detected:
         \(gpus.isEmpty ? "    (none)" : gpus)
          GPU select: \(gpuSel) | force-VRAM-buffers: \(env["GGML_METAL_SHARED_BUFFERS_DISABLE"] == "1" ? "yes" : "no")
-         settings: ngl=\(settings.nglArgument) \(moeLine) ctx=\(settings.ctx) fa=\(settings.flashAttn)\(kvLine) cacheRAM=\(settings.cacheRAM)
+         settings: ngl=\(settings.nglArgument) \(moeLine) ctx=\(settings.contextAutomatic ? "auto" : String(settings.ctx)) fa=\(settings.flashAttn)\(kvLine) cacheRAM=\(settings.cacheRAM)
          dflash : \(settings.routerMode ? "per-model router plan" : settings.dflashPlanSummary)
          env: \(envLine)
          args: \(redact(settings.arguments).joined(separator: " "))\(fallbackNote)
@@ -2550,7 +2552,8 @@ final class ServerController: ObservableObject {
 
     func stop() {
         AudioStudioController.shared.shutdown()
-        SpeechDictationController.shared.shutdown()
+        // A started Whisper service is independent of the engine; keep it ready.
+        SpeechDictationController.shared.shutdownPreservingService()
         AppleSpeechDictationController.shared.shutdown()
         healthTask?.cancel()
         dflashMemoryTask?.cancel()
@@ -2697,11 +2700,12 @@ final class ServerController: ObservableObject {
         }
     }
 
-    /// The engine's own name for the overview, without its version ("QEngine 1.7.4 (QEmac 0.1.2)" -> "QEngine"), nil for
-    /// llama-server (its build_info is a build number) or when the engine reports none.
+    /// The running engine's name for the overview, without its version ("QEngine 1.7.4 (QEmac 0.1.2)" -> "QEngine";
+    /// llama-server's build number "b1234-abc" -> "llama.cpp"), for the bundled and external engines alike; nil when
+    /// the engine reports none.
     var engineLabel: String? {
-        guard state == .running, let b = engineBuild?.trimmingCharacters(in: .whitespaces), !b.isEmpty,
-              b.range(of: #"^b[0-9]+"#, options: .regularExpression) == nil else { return nil }
+        guard state == .running, let b = engineBuild?.trimmingCharacters(in: .whitespaces), !b.isEmpty else { return nil }
+        if b.range(of: #"^b[0-9]+"#, options: .regularExpression) != nil { return "llama.cpp" }
         let words = (b.components(separatedBy: " (").first ?? b).split(separator: " ")
             .prefix { $0.range(of: #"^v?[0-9]"#, options: .regularExpression) == nil }
         return words.isEmpty ? nil : words.joined(separator: " ")

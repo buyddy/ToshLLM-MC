@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
 
 struct AudioControls: View {
     @ObservedObject var studio: AudioStudioController
+    @ObservedObject private var dictation = SpeechDictationController.shared
     @EnvironmentObject private var loc: Localizer
     @EnvironmentObject private var models: ModelStore
     @EnvironmentObject private var server: ServerController
@@ -16,6 +17,9 @@ struct AudioControls: View {
     @AppStorage(SettingsKeys.whisperModel) private var whisperModelID = WhisperModel.recommendedID
     @AppStorage(SettingsKeys.gpuIndex) private var gpuIndex = -1
     @AppStorage(SettingsKeys.whisperLoadPolicy) private var loadPolicyRaw = WhisperLoadPolicy.onDemand.rawValue
+    @AppStorage(SettingsKeys.whisperServiceAutoStart) private var serviceAutoStart = false
+    @AppStorage(SettingsKeys.whisperServiceLAN) private var serviceLAN = false
+    @AppStorage(SettingsKeys.whisperServicePort) private var servicePort = SpeechDictationController.defaultServicePort
     @AppStorage(SettingsKeys.audioOperation) private var operationRaw = AudioStudioOperation.transcribe.rawValue
     @AppStorage(SettingsKeys.audioLanguage) private var language = "auto"
     @AppStorage(SettingsKeys.audioTargetLanguage) private var targetLanguage = "Español"
@@ -31,6 +35,16 @@ struct AudioControls: View {
     @AppStorage(SettingsKeys.ncmoe) private var ncmoe = 0
 
     private var model: WhisperModel { WhisperModel.model(id: whisperModelID) }
+
+    /// Renders the service port without locale grouping separators so it shows
+    /// `18091` rather than `18,091`.
+    private static let plainPortFormatter: NumberFormatter = {
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .none
+        formatter.usesGroupingSeparator = false
+        formatter.allowsFloats = false
+        return formatter
+    }()
     private var operation: AudioStudioOperation {
         AudioStudioOperation(rawValue: operationRaw) ?? .transcribe
     }
@@ -302,9 +316,190 @@ struct AudioControls: View {
                     }
                     .help(loc.t("Selecciona la GPU que ejecutará Whisper.",
                                 "Select the GPU that runs Whisper."))
+                    .disabled(dictation.serviceState.isActive)
                 }
+
+                Divider()
+                serviceControl
             }
         }
+    }
+
+    // MARK: - Persistent service
+
+    /// Start/stop the service the same way the LLM engines work: the model loads once
+    /// and stays ready, on this Mac or on the local network, with or without a job.
+    @ViewBuilder
+    private var serviceControl: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Label(loc.t("Servicio", "Service"), systemImage: "server.rack")
+                    .font(.caption).foregroundStyle(.secondary)
+                Spacer(minLength: 8)
+                serviceBadge
+            }
+
+            Text(loc.t("Mantiene el modelo cargado y listo, con o sin trabajo en cola.",
+                       "Keeps the model loaded and ready, with or without work queued."))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            if dictation.serviceState.isActive {
+                Button(role: .destructive) {
+                    dictation.stopService()
+                } label: {
+                    Label(loc.t("Detener servicio", "Stop service"), systemImage: "stop.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .help(loc.t("Libera el modelo y su VRAM.",
+                            "Releases the model and its VRAM."))
+            } else {
+                Button {
+                    startService()
+                } label: {
+                    Label(loc.t("Iniciar servicio", "Start service"), systemImage: "play.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .disabled(!models.whisperModelInstalled(model))
+                .help(loc.t("Carga el modelo y deja el servicio a la espera de trabajo.",
+                            "Loads the model and leaves the service waiting for work."))
+            }
+
+            if dictation.serviceState.isActive {
+                serviceEndpoint
+            }
+
+            serviceScopeControl
+
+            if let failure = serviceFailure {
+                Label(loc.half(failure), systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var serviceBadge: some View {
+        switch dictation.serviceState {
+        case .running:
+            Label(loc.t("Activo", "Running"), systemImage: "circle.fill")
+                .foregroundStyle(.green).font(.caption)
+        case .starting:
+            Label(loc.t("Iniciando…", "Starting…"), systemImage: "circle.fill")
+                .foregroundStyle(.orange).font(.caption)
+        case .failed:
+            Label(loc.t("Error", "Error"), systemImage: "exclamationmark.triangle.fill")
+                .foregroundStyle(.red).font(.caption)
+        case .stopped:
+            Label(loc.t("Detenido", "Stopped"), systemImage: "circle")
+                .foregroundStyle(.secondary).font(.caption)
+        }
+    }
+
+    /// Where another machine posts audio, or the loopback address while it is private.
+    @ViewBuilder
+    private var serviceEndpoint: some View {
+        if let url = dictation.serviceEndpointURL {
+            HStack(spacing: 6) {
+                Image(systemName: dictation.serviceLAN ? "wifi" : "lock.fill")
+                    .foregroundStyle(.secondary)
+                Text(verbatim: url.absoluteString)
+                    .font(.caption.monospaced())
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 4)
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(url.absoluteString, forType: .string)
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                }
+                .buttonStyle(.borderless)
+                .help(loc.t("Copiar la dirección del servicio", "Copy the service address"))
+            }
+            .padding(7)
+            .background(WorkspaceStyle.inset.opacity(0.55),
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        } else if dictation.serviceLAN {
+            Text(loc.t("Sin dirección de red: el servicio escuchará en todas las interfaces.",
+                       "No network address: the service will listen on every interface."))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private var serviceScopeControl: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: "wifi").frame(width: 16).foregroundStyle(.secondary)
+                Text(loc.t("Servir en la red local", "Serve on the local network")).font(.caption)
+                Spacer(minLength: 8)
+                Toggle(loc.t("Servir en la red local", "Serve on the local network"),
+                       isOn: serviceLANBinding)
+                    .labelsHidden().toggleStyle(.switch).controlSize(.small)
+            }
+            .help(loc.t("Abre el puerto en todas las interfaces para que otras máquinas usen el servicio. Reinicia el servicio si está activo.",
+                        "Opens the port on every interface so other machines can use the service. Restarts the service if it is running."))
+
+            HStack(spacing: 8) {
+                Image(systemName: "network").frame(width: 16).foregroundStyle(.secondary)
+                Text(loc.t("Puerto", "Port")).font(.caption)
+                Spacer(minLength: 8)
+                TextField("", value: $servicePort, formatter: Self.plainPortFormatter)
+                    .textFieldStyle(.plain)
+                    .frame(width: 76)
+                    .multilineTextAlignment(.trailing)
+                    .padding(5)
+                    .workspaceFieldSurface()
+                    .disabled(dictation.serviceState.isActive)
+                    .onSubmit { restartServiceIfRunning() }
+            }
+            .help(loc.t("Puerto del servicio de Whisper. Otras máquinas conectan a http://<IP-de-la-Mac>:puerto/inference",
+                        "The Whisper service port. Other machines connect to http://<Mac-IP>:port/inference"))
+
+            if serviceLAN {
+                Label(loc.t("whisper-server no usa clave: expón el servicio solo en redes confiables.",
+                            "whisper-server has no key: expose the service only on trusted networks."),
+                      systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
+            Toggle(loc.t("Iniciar el servicio al abrir", "Start the service at launch"),
+                   isOn: $serviceAutoStart)
+                .font(.caption)
+                .toggleStyle(.checkbox)
+                .disabled(dictation.serviceState.isActive)
+                .help(loc.t("Deja el modelo listo desde el arranque, sin esperar al primer trabajo.",
+                            "Leaves the model ready from launch, without waiting for the first job."))
+        }
+    }
+
+    private var serviceFailure: String? {
+        if case .failed(let message) = dictation.serviceState { return message }
+        return nil
+    }
+
+    /// Changing the scope or port while the service is up restarts it, the way the
+    /// engine's discoverable toggle does.
+    private var serviceLANBinding: Binding<Bool> {
+        Binding(get: { serviceLAN }, set: { value in
+            serviceLAN = value
+            restartServiceIfRunning()
+        })
+    }
+
+    private func startService() {
+        dictation.startService(modelURL: model.url(in: models.whisperDirectory),
+                               gpuIndex: gpuIndex, lan: serviceLAN, port: servicePort)
+    }
+
+    private func restartServiceIfRunning() {
+        guard dictation.serviceState.isActive else { return }
+        dictation.stopService()
+        startService()
     }
 
     @ViewBuilder
@@ -476,6 +671,7 @@ struct AudioControls: View {
         studio.sourceURL != nil && models.whisperModelInstalled(model)
             && (!vadMode.isEnabled || models.whisperVADInstalled)
             && (operation != .translateLocal || canUseTranslationServer)
+            && dictation.isServiceReady
     }
 
     private var canRetryTranslation: Bool {

@@ -4464,6 +4464,9 @@ struct NativeChatView: View {
     }
 
     private func configureWhisperResidency() {
+        // A service started from the voice tab stays up until the user stops it;
+        // the load policy must not tear it down.
+        guard !dictation.servicePinned else { return }
         guard whisperLoadPolicy == .alwaysLoaded else {
             dictation.unloadPersistentModel()
             return
@@ -4483,7 +4486,8 @@ struct NativeChatView: View {
         transcriptionQueue.removeAll()
         transcriptionPending = 0
         attachments.removeAll { pendingAttachmentIDs.contains($0.id) }
-        dictation.shutdown()
+        // Clear the queue, but leave a started service ready for the next conversation.
+        dictation.shutdownPreservingService()
         appleDictation.shutdown()
         if audioRecorder.isRecording {
             audioRecorder.cancel()

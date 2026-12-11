@@ -38,12 +38,23 @@ jobs:
   # release tag (below), so a version-bump commit and its tag don't compile the app
   # twice on the same SHA.
   test:
-    if: github.event_name == 'push' && github.ref_type == 'branch'
-    name: Unit tests
-    runs-on: macos-26
-    timeout-minutes: 20
+    if: github.actor != 'dependabot[bot]' && github.event_name == 'push' && github.ref_type == 'branch'
+    name: Unit tests (Intel x86_64)
+    # ToshLLM MC ships for Intel Macs, so its tests run natively on Intel, not on
+    # Apple Silicon. macos-15-intel is GitHub's last Intel image (until ~Aug 2027).
+    runs-on: macos-15-intel
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v6
+      - name: Use Xcode 26 (the app needs the macOS 26 SDK)
+        run: |
+          xcode=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
+          if [ -z "$xcode" ]; then
+            echo "::error::No Xcode 26 on this runner"; ls -d /Applications/Xcode*.app; exit 1
+          fi
+          sudo xcode-select -s "$xcode"
+          xcodebuild -version
+          uname -m
       - run: swift test
       - name: Math helper tests
         run: |
@@ -54,6 +65,8 @@ jobs:
           vendor/tosh-sympy/python/bin/python3 -I helpers/tosh-sympy/tests/test_remote.py
 
   build:
+    # Dependabot PRs and bot-triggered events do not need build runners.
+    if: github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]'
     # PRs validate a single variant; tags and manual runs build BOTH CPU variants
     # (standard = AVX2, noavx2 = pre-AVX2 legacy) and ship a DMG for each. A branch
     # push only builds and tests the engines, and only when they changed.

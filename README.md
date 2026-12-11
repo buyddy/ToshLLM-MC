@@ -142,12 +142,16 @@ In this run, the bundled stable-diffusion.cpp engine (`sd-cli`) used an NVIDIA G
 
 ![ToshLLM MC Image Studio showing a generated arctic fox, the GeForce RTX GPU selection, and the 16-second generation time](Assets/toshllm-mc-sd-cuda.png)
 
-### Whisper transcription on CUDA
+### Whisper transcription (with metal and CUDA)
 
-Audio Studio shows the transcript of a 58-second clip using Whisper Large v3 Turbo on an NVIDIA GeForce RTX 3090.
+Whisper now runs as a local server that keeps the model loaded and ready. Transcribing multiple files no longer reloads the model each time. Other apps and MCP clients can also send requests directly to its local inference endpoint.
 
-![ToshLLM MC Audio Studio showing a Whisper transcript with GeForce RTX 3090 (CUDA) selected](Assets/toshllm-mc-whisper-cuda.png)
+![ToshLLM MC Audio Studio showing Whisper transcription with the model server running at a local inference endpoint](Assets/toshllm-mc-whisper-server.png)
 
 ## Credits and license
 
 ToshLLM MC is based on [ToshLLM by Engelbert Delgado and contributors](https://github.com/engeldlgado/toshllm). CUDA support uses the [intel-mac-cuda project](https://github.com/buyddy/intel-mac-cuda). See the repository’s [license](LICENSE).
+
+## Development tools
+
+Developed with AI-assisted coding and debugging using OpenAI Codex, Anthropic Claude, and Google Antigravity (with the Gemini model).

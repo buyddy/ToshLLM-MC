@@ -48,6 +48,12 @@ enum SettingsKeys {
     static let whisperModel = "whisperModel"
     static let speechInputMethod = "speechInputMethod"
     static let whisperLoadPolicy = "whisperLoadPolicy"
+    /// Bring the persistent Whisper service up at launch, so it is ready before any job.
+    static let whisperServiceAutoStart = "whisperServiceAutoStart"
+    /// Serve the persistent Whisper service on the local network, not loopback only.
+    static let whisperServiceLAN = "whisperServiceLAN"
+    /// Port the persistent Whisper service listens on (0 falls back to the default).
+    static let whisperServicePort = "whisperServicePort"
     static let audioOperation = "audioOperation"
     static let audioLanguage = "audioLanguage"
     static let audioTargetLanguage = "audioTargetLanguage"
@@ -296,6 +302,7 @@ enum SettingsKeys {
     static let resettableOptionKeys = [
         serverBinary, port, ngl, ncmoe, ctx, contextAutomatic, threads, flashAttn, noMmap, jinja,
         vramReserve, gpuIndex, gpuList, whisperModel, speechInputMethod, whisperLoadPolicy,
+        whisperServiceAutoStart, whisperServiceLAN, whisperServicePort,
         audioOperation, audioLanguage, audioTargetLanguage, audioExportFormat,
         audioFollowTranscript, audioTranscriptMode, audioExportTrack,
         audioGlossary, audioTranslationModel, audioVADMode,

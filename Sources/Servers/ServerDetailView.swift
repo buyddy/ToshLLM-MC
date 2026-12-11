@@ -111,11 +111,14 @@ private struct ServerMetricStrip: View {
                             detail: estimate.map { String(format: "%.1f GB RAM", $0.ramGB) }
                                 ?? loc.t("Selecciona un modelo", "Choose a model"), tint: .chartSecondary)
             DashboardMetric(title: loc.t("Longitud de contexto", "Context length"), icon: "doc.plaintext",
-                            value: settings.contextAutomatic ? loc.t("Auto · 16k", "Auto · 16k") : ServerSettings.contextLabel(settings.ctx),
+                            value: settings.contextAutomatic
+                                ? "Auto" + (server.state == .running ? server.engineContext.map { " · " + ServerSettings.contextLabel($0) } ?? "" : "")
+                                : ServerSettings.contextLabel(settings.ctx),
                             detail: settings.contextAutomatic
-                                ? loc.t("Seleccionado por la app", "Selected by the app")
+                                ? loc.t("Lo elige el motor", "Chosen by the engine")
                                 : loc.t("Máximo configurado", "Configured maximum"),
-                            progress: min(Double(settings.ctx) / 262_144, 1), tint: .chartSecondary)
+                            progress: min(Double(settings.contextAutomatic ? (server.engineContext ?? 0) : settings.ctx) / 262_144, 1),
+                            tint: .chartSecondary)
         }
     }
 
@@ -705,7 +708,7 @@ private struct ServerConfigurationWorkspace: View {
         let choices = facts.contextChoices
         let trained = facts.trainedContext
         var options: [ToshDropdown<String>.Option] = [.init(value: "automatic", title: loc.t("Automático", "Automatic"),
-               subtitle: loc.t("Recomendado · 16k", "Recommended · 16k"), systemImage: "wand.and.stars")]
+               subtitle: loc.t("Lo elige el motor", "Chosen by the engine"), systemImage: "wand.and.stars")]
         options += choices.map {
             .init(value: String($0), title: ServerSettings.contextLabel($0),
                   subtitle: $0 == trained ? loc.t("Máximo del modelo", "Model maximum") : nil, systemImage: "doc.plaintext")

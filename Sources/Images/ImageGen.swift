@@ -1128,12 +1128,15 @@ struct ImageInstanceConfig: Codable, Identifiable, Equatable {
     var isCustom: Bool { modelID == ImageGenCatalog.customID }
 
     /// Auxiliary GPU for the encoder/VAE split, or nil when the split is off,
-    /// points at the main GPU, or the slot no longer exists.
-    func auxGPU(gpuCount: Int) -> Int? {
-        guard gpuCount > 1, auxGPUIndex != gpuIndex else { return nil }
-        let metal = ServerController.availableGPUs().filter(\.isMetalDevice)
-        return metal.contains { $0.index == gpuIndex } && metal.contains { $0.index == auxGPUIndex }
-            ? auxGPUIndex : nil
+    /// points at the main GPU, or the slot no longer exists. Both GPUs must be Metal
+    /// devices: a CUDA card cannot take part in the split. `metalIndices` defaults to
+    /// the GPUs this Mac reports; tests pass their own so they don't depend on hardware.
+    func auxGPU(gpuCount: Int, metalIndices: Set<Int>? = nil) -> Int? {
+        guard gpuCount > 1, auxGPUIndex >= 0, auxGPUIndex < gpuCount,
+              auxGPUIndex != gpuIndex else { return nil }
+        let metal = metalIndices
+            ?? Set(ServerController.availableGPUs().filter(\.isMetalDevice).map(\.index))
+        return metal.contains(gpuIndex) && metal.contains(auxGPUIndex) ? auxGPUIndex : nil
     }
 
     var aspectValue: ImageAspect { ImageAspect(rawValue: aspect) ?? .square }

@@ -60,6 +60,7 @@ final class AudioStudioController: ObservableObject {
     private var runID: UUID?
     private var ticker: Task<Void, Never>?
     private var translationTask: Task<Void, Never>?
+    private var serviceInferenceTask: Task<Void, Never>?
     private var timeObserver: Any?
     private var restoreModelURL: URL?
     private var restoreGPUIndex = 0
@@ -180,7 +181,9 @@ final class AudioStudioController: ObservableObject {
         restoreModelURL = modelURL
         restoreGPUIndex = gpuIndex
         shouldRestorePersistentModel = restorePersistentModel
-        SpeechDictationController.shared.shutdown()
+        // A started service is already holding the model: cancel in-flight work but
+        // leave the service up so this job reuses it.
+        SpeechDictationController.shared.shutdownPreservingService()
 
         let id = UUID()
         runID = id
@@ -349,6 +352,8 @@ final class AudioStudioController: ObservableObject {
         stderrPipe = nil
         translationTask?.cancel()
         translationTask = nil
+        serviceInferenceTask?.cancel()
+        serviceInferenceTask = nil
         ticker?.cancel()
         ticker = nil
         cleanupWorkDirectory()
@@ -405,8 +410,9 @@ final class AudioStudioController: ObservableObject {
                             targetLanguage: String, chatPort: Int, routerModel: String?,
                             glossary: String) {
         guard let id = runID, let workDirectory else { return }
-        guard let launch = SpeechDictationController.whisperLaunch(gpuIndex: gpuIndex, persistent: false) else {
-            fail("CUDA transcription requires the running firmware service and prebuilt whisper-cli.")
+        // The persistent Whisper service is the transcription backend; it must be running.
+        guard SpeechDictationController.shared.isServiceReady else {
+            fail("Inicia primero el servicio de Whisper / start the Whisper service first.")
             return
         }
         stage = .transcribing
@@ -414,46 +420,97 @@ final class AudioStudioController: ObservableObject {
         let base = workDirectory.appendingPathComponent("result")
         outputBase = base
 
-        let whisper = Process()
-        whisper.executableURL = URL(fileURLWithPath: launch.binary)
-        var arguments = Self.whisperArguments(
-            audioURL: audioURL, modelURL: modelURL, vadModelURL: vadModelURL,
-            vadConfiguration: vadConfiguration, outputBase: base,
-            gpuIndex: launch.ordinal, language: language
-        )
-        if operation == .translateEnglish { arguments.append("-tr") }
-        whisper.arguments = arguments
-        whisper.environment = launch.environment
-        whisper.standardOutput = FileHandle.nullDevice
-        let diagnostics = Pipe()
-        stderrPipe = diagnostics
-        whisper.standardError = diagnostics
-        diagnostics.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            guard !data.isEmpty else { return }
-            let chunk = String(decoding: data, as: UTF8.self)
-            Task { @MainActor in self?.consumeDiagnostics(chunk, runID: id) }
-        }
-        whisper.terminationHandler = { [weak self] completed in
-            Task { @MainActor in
-                guard let self, self.runID == id else { return }
-                self.stderrPipe?.fileHandleForReading.readabilityHandler = nil
-                self.stderrPipe = nil
-                self.process = nil
-                guard completed.terminationStatus == 0 else {
-                    self.fail(self.stderrBuffer.split(whereSeparator: \.isNewline).last.map(String.init) ?? "Whisper.cpp no pudo completar la transcripción / could not complete the transcription.")
-                    return
-                }
+        serviceInferenceTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let transcript = try await self.transcribeViaWhisperService(
+                    audioURL: audioURL, language: language, operation: operation)
+                try Task.checkCancellation()
+                guard self.runID == id else { return }
+                try Self.writeServiceTranscript(transcript, to: base)
+                guard self.runID == id else { return }
                 self.loadWhisperResult(operation: operation, targetLanguage: targetLanguage,
                                        chatPort: chatPort, routerModel: routerModel, glossary: glossary)
+            } catch is CancellationError {
+                return
+            } catch {
+                let nsError = error as NSError
+                if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
+                    return
+                }
+                guard self.runID == id else { return }
+                self.fail(error.localizedDescription)
             }
         }
-        do {
-            try whisper.run()
-            process = whisper
-        } catch {
-            fail(error.localizedDescription)
+    }
+
+    private func transcribeViaWhisperService(audioURL: URL, language: String,
+                                             operation: AudioStudioOperation) async throws -> WhisperServiceTranscript {
+        let audio = try Data(contentsOf: audioURL)
+        let boundary = "ToshLLM-\(UUID().uuidString)"
+        var body = Data()
+        func append(_ string: String) { body.append(Data(string.utf8)) }
+        func field(_ name: String, _ value: String) {
+            append("--\(boundary)\r\n")
+            append("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n")
+            append("\(value)\r\n")
         }
+        field("language", language)
+        field("response_format", "verbose_json")
+        if operation == .translateEnglish { field("translate", "true") }
+        append("--\(boundary)\r\n")
+        append("Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n")
+        append("Content-Type: audio/wav\r\n\r\n")
+        body.append(audio)
+        append("\r\n--\(boundary)--\r\n")
+
+        let port = SpeechDictationController.shared.servicePort
+        guard let url = URL(string: "http://127.0.0.1:\(port)/inference") else {
+            throw WhisperServiceError.invalidResponse
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 3_600
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        request.httpBody = body
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else {
+            let detail = String(data: data.prefix(300), encoding: .utf8) ?? ""
+            throw WhisperServiceError.server(status, detail)
+        }
+        return try Self.parseVerboseJSON(data)
+    }
+
+    private static func writeServiceTranscript(_ transcript: WhisperServiceTranscript, to base: URL) throws {
+        let srtURL = base.appendingPathExtension("srt")
+        try SubtitleCue.srt(transcript.cues).write(to: srtURL, atomically: true, encoding: .utf8)
+        let jsonURL = base.appendingPathExtension("json")
+        let payload: [String: Any] = ["language": transcript.language]
+        let json = try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted])
+        try json.write(to: jsonURL)
+    }
+
+    private static func parseVerboseJSON(_ data: Data) throws -> WhisperServiceTranscript {
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw WhisperServiceError.invalidResponse
+        }
+        let language = (root["language"] as? String) ?? "unknown"
+        var cues: [SubtitleCue] = []
+        if let segments = root["segments"] as? [[String: Any]] {
+            for (index, segment) in segments.enumerated() {
+                let text = (segment["text"] as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                guard !text.isEmpty else { continue }
+                let start = (segment["start"] as? TimeInterval) ?? 0
+                let end = (segment["end"] as? TimeInterval) ?? start
+                cues.append(SubtitleCue(id: index + 1, start: start,
+                                        end: max(end, start + 0.5), text: text))
+            }
+        }
+        guard !cues.isEmpty else { throw WhisperServiceError.noSpeech }
+        return WhisperServiceTranscript(cues: cues, language: language)
     }
 
     nonisolated static func whisperArguments(audioURL: URL, modelURL: URL, vadModelURL: URL,
@@ -1026,6 +1083,8 @@ final class AudioStudioController: ObservableObject {
     private func fail(_ message: String) {
         runID = nil
         translationTask = nil
+        serviceInferenceTask?.cancel()
+        serviceInferenceTask = nil
         stage = .failed(message)
         error = message
         process = nil
@@ -1061,4 +1120,27 @@ final class AudioStudioController: ObservableObject {
         stderrBuffer = ""
     }
 
+}
+
+struct WhisperServiceTranscript {
+    let cues: [SubtitleCue]
+    let language: String
+}
+
+enum WhisperServiceError: LocalizedError {
+    case server(Int, String)
+    case invalidResponse
+    case noSpeech
+
+    var errorDescription: String? {
+        switch self {
+        case .server(let status, let detail):
+            let suffix = detail.isEmpty ? "" : ": \(detail)"
+            return "El servicio de Whisper rechazó la transcripción (HTTP \(status))\(suffix) / the Whisper service rejected the transcription (HTTP \(status))\(suffix)"
+        case .invalidResponse:
+            return "El servicio de Whisper devolvió una respuesta no válida / the Whisper service returned an invalid response."
+        case .noSpeech:
+            return "No se detectó voz en el servicio / no speech was detected by the service."
+        }
+    }
 }
