@@ -151,3 +151,7 @@ Audio Studio shows the transcript of a 58-second clip using Whisper Large v3 Tur
 ## Credits and license
 
 ToshLLM MC is based on [ToshLLM by Engelbert Delgado and contributors](https://github.com/engeldlgado/toshllm). CUDA support uses the [intel-mac-cuda project](https://github.com/buyddy/intel-mac-cuda). See the repository’s [license](LICENSE).
+
+## Development tools
+
+Developed with AI-assisted coding and debugging using OpenAI Codex, Anthropic Claude, and Google Antigravity (with the Gemini model).
