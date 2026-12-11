@@ -45,7 +45,7 @@ jobs:
     runs-on: macos-15-intel
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Use Xcode 26 (the app needs the macOS 26 SDK)
         run: |
           xcode=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
@@ -84,7 +84,7 @@ jobs:
       TOSH_NO_AVX2: ${{ matrix.variant == 'noavx2' && '1' || '' }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -300,7 +300,7 @@ jobs:
     runs-on: macos-26
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Download built DMGs
         uses: actions/download-artifact@v8
