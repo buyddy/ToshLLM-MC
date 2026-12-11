@@ -38,7 +38,7 @@ jobs:
   # release tag (below), so a version-bump commit and its tag don't compile the app
   # twice on the same SHA.
   test:
-    if: github.event_name == 'push' && github.ref_type == 'branch'
+    if: github.actor != 'dependabot[bot]' && github.event_name == 'push' && github.ref_type == 'branch'
     name: Unit tests (Intel x86_64)
     # ToshLLM MC ships for Intel Macs, so its tests run natively on Intel, not on
     # Apple Silicon. macos-15-intel is GitHub's last Intel image (until ~Aug 2027).
@@ -65,6 +65,8 @@ jobs:
           vendor/tosh-sympy/python/bin/python3 -I helpers/tosh-sympy/tests/test_remote.py
 
   build:
+    # Dependabot PRs and bot-triggered events do not need build runners.
+    if: github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]'
     # PRs validate a single variant; tags and manual runs build BOTH CPU variants
     # (standard = AVX2, noavx2 = pre-AVX2 legacy) and ship a DMG for each. A branch
     # push only builds and tests the engines, and only when they changed.

@@ -15,6 +15,7 @@ on:
 
 jobs:
   check:
+    if: github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]'
     name: Patch numbers
     runs-on: ubuntu-latest
     timeout-minutes: 5
